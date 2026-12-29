@@ -1,4 +1,4 @@
-"""Structured JSON logging utilities with run correlation and zero external dependencies."""
+"""Structured JSON logging utilities with run and OpenTelemetry trace correlation."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, TextIO
+
+from opentelemetry import trace as otel_trace
 
 PACKAGE_LOGGER_NAME = "weekly_menu"
 
@@ -56,6 +58,11 @@ def get_run_id() -> str | None:
     return _run_id_var.get()
 
 
+def get_command() -> str | None:
+    """Return the active CLI command name, if any."""
+    return _command_var.get()
+
+
 @contextmanager
 def log_run_context(command: str, run_id: str | None = None) -> Iterator[str]:
     """Bind run_id and command to async/thread-local context for all nested log calls."""
@@ -87,6 +94,11 @@ class JsonLogFormatter(logging.Formatter):
         command = _command_var.get()
         if command is not None:
             payload["command"] = command
+
+        span_ctx = otel_trace.get_current_span().get_span_context()
+        if span_ctx is not None and span_ctx.is_valid:
+            payload["trace_id"] = format(span_ctx.trace_id, "032x")
+            payload["span_id"] = format(span_ctx.span_id, "016x")
 
         for key, value in record.__dict__.items():
             if key in _RESERVED_RECORD_ATTRS or key.startswith("_"):

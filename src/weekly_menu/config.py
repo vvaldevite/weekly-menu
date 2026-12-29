@@ -42,6 +42,13 @@ class Settings(BaseSettings):
     weekly_menu_log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(default="INFO")
     weekly_menu_log_file: Path | None = Field(default=None)
 
+    # Local standalone OpenTelemetry defaults (zero external collector required)
+    weekly_menu_otel_exporter: Literal["none", "file", "console", "both"] = Field(default="file")
+    weekly_menu_otel_traces_file: Path | None = Field(default=None)
+    weekly_menu_otel_metrics_file: Path | None = Field(default=None)
+    weekly_menu_otel_service_name: str = Field(default="weekly-menu")
+    weekly_menu_otel_capture_content: bool = Field(default=False)
+
     @field_validator("weekly_menu_log_format", mode="before")
     @classmethod
     def _normalize_log_format(cls, value: object) -> object:
@@ -56,9 +63,21 @@ class Settings(BaseSettings):
             return value.strip().upper()
         return value
 
-    @field_validator("weekly_menu_log_file", mode="before")
+    @field_validator("weekly_menu_otel_exporter", mode="before")
     @classmethod
-    def _empty_log_file_to_none(cls, value: object) -> object:
+    def _normalize_otel_exporter(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator(
+        "weekly_menu_log_file",
+        "weekly_menu_otel_traces_file",
+        "weekly_menu_otel_metrics_file",
+        mode="before",
+    )
+    @classmethod
+    def _empty_path_to_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
             return None
         return value
@@ -74,6 +93,18 @@ class Settings(BaseSettings):
     @property
     def memory_path(self) -> Path:
         return self.weekly_menu_data_dir / "memory.json"
+
+    @property
+    def otel_traces_path(self) -> Path:
+        return self.weekly_menu_otel_traces_file or (
+            self.weekly_menu_data_dir / "telemetry" / "traces.jsonl"
+        )
+
+    @property
+    def otel_metrics_path(self) -> Path:
+        return self.weekly_menu_otel_metrics_file or (
+            self.weekly_menu_data_dir / "telemetry" / "metrics.jsonl"
+        )
 
     def validate_vertex_ai(self) -> None:
         """Raise ValueError if Vertex AI credentials are clearly misconfigured."""

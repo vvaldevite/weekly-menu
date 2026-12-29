@@ -9,7 +9,8 @@ A CLI weekly meal planning agent built with **Google ADK (Agent Development Kit)
 - **Native-Language Recipe Pipeline:** Searches for authentic recipes in each dish's native language via Google Search grounding, then translates them to English while preserving original culinary terms and verified grounding URLs.
 - **International Metric Units Only:** Normalizes all quantities and temperatures to metric (`g`, `kg`, `ml`, `L`, `°C`, `cm`) and flags un-converted imperial units.
 - **Two-Stage Macro & Compliance Verification:** Combines zero-cost deterministic checks (allergens, restrictions, excluded countries, slot macro caps, metric units) with a semantic LLM audit for hidden ingredients/carbs, automatically swapping slots with hard violations (up to `MAX_SWAP_RETRIES`).
-- **Live Progress & Structured JSON Logging:** Streams timestamped intermediate status updates (and a TTY spinner) to `stderr` by default, with optional structured JSON Lines (`--log-format json` on `stderr` and/or `--log-file <path>` `.jsonl`) carrying `run_id` correlation, agent models, latencies (`duration_ms`), cache hits, grounding URL counts, verification issue counts, and swaps—while keeping `stdout` strictly valid Markdown or JSON.
+- **Live Progress & Structured JSON Logging:** Streams timestamped intermediate status updates (and a TTY spinner) to `stderr` by default, with optional structured JSON Lines (`--log-format json` on `stderr` and/or `--log-file <path>` `.jsonl`) carrying `run_id`, OpenTelemetry `trace_id`/`span_id` correlation, agent models, latencies (`duration_ms`), cache hits, grounding URL counts, verification issue counts, and swaps—while keeping `stdout` strictly valid Markdown or JSON.
+- **Standalone Local OpenTelemetry (Zero External Tools):** Built-in OpenTelemetry tracing and metrics using pure Python SDK local JSONL exporters (`data/telemetry/traces.jsonl` & `data/telemetry/metrics.jsonl`) plus optional stderr export (`--otel-exporter console`), capturing both orchestrator workflow spans/metrics and Google ADK's native `gen_ai.*` spans/metrics automatically. Inspect span waterfalls and metric rollups directly in the terminal via `weekly-menu telemetry` without running Jaeger, Prometheus, Grafana, or an OTel Collector.
 - **Local Caching & Atomic Persistence:** Caches parsed preferences, recipes, and the last 12 weeks of history in `data/memory.json` using atomic writes behind a pluggable `StateStore` protocol.
 
 ## Architecture
@@ -83,6 +84,11 @@ gcloud auth application-default set-quota-project <your-gcp-project-id>
    | `WEEKLY_MENU_LOG_FORMAT` | `text` | Stderr logging mode: `text` (Rich progress) or `json` (JSON Lines) |
    | `WEEKLY_MENU_LOG_LEVEL` | `INFO` | Structured log level: `DEBUG`, `INFO`, `WARNING`, or `ERROR` (`DEBUG` includes prompts/responses) |
    | `WEEKLY_MENU_LOG_FILE` | *(unset)* | Optional path to append structured JSON Lines (`.jsonl`) logs |
+   | `WEEKLY_MENU_OTEL_EXPORTER` | `file` | Local standalone OpenTelemetry exporter: `file`, `console`, `both`, or `none` |
+   | `WEEKLY_MENU_OTEL_TRACES_FILE` | `<data_dir>/telemetry/traces.jsonl` | Local JSONL file path for OpenTelemetry trace spans |
+   | `WEEKLY_MENU_OTEL_METRICS_FILE` | `<data_dir>/telemetry/metrics.jsonl` | Local JSONL file path for OpenTelemetry metric snapshots |
+   | `WEEKLY_MENU_OTEL_SERVICE_NAME` | `weekly-menu` | OpenTelemetry `service.name` resource attribute (also honors `OTEL_SERVICE_NAME`) |
+   | `WEEKLY_MENU_OTEL_CAPTURE_CONTENT` | `false` | When `true`, records prompt/completion events on agent spans (also honors `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`) |
 
 3. **Initialize your preferences file:**
    ```bash
@@ -164,7 +170,34 @@ uv run --env-file .env weekly-menu plan --format json --log-format json > out/me
 uv run --env-file .env weekly-menu plan --log-file ./data/debug.jsonl --log-level DEBUG
 ```
 
-Every JSON log line includes `timestamp` (UTC ISO-8601), `severity`, `logger`, `event`, `message`, `run_id`, `command`, and event-specific telemetry such as `agent_name`, `model`, `duration_ms`, `grounding_url_count`, `hard_issues`, `soft_issues`, and structured `error` details on failure.
+Every JSON log line includes `timestamp` (UTC ISO-8601), `severity`, `logger`, `event`, `message`, `run_id`, `command`, OpenTelemetry `trace_id`/`span_id`, and event-specific telemetry such as `agent_name`, `model`, `duration_ms`, `grounding_url_count`, `hard_issues`, `soft_issues`, and structured `error` details on failure.
+
+### Standalone Local OpenTelemetry (No External Tools)
+
+OpenTelemetry tracing and metrics run 100% locally in-process using the OpenTelemetry Python SDK—no Collector, Jaeger, Prometheus, Grafana, or Docker container required. By default (`WEEKLY_MENU_OTEL_EXPORTER=file`), every run exports spans to `data/telemetry/traces.jsonl` and DELTA metric snapshots to `data/telemetry/metrics.jsonl`, automatically capturing both `weekly_menu.*` workflow spans/metrics and Google ADK's native `gcp.vertex.agent` (`invoke_agent`, `generate_content`, token usage) telemetry in the same trace tree.
+
+```bash
+# List recent local traces
+uv run weekly-menu telemetry traces
+
+# Render the nested span waterfall for the latest trace (or pass a trace_id / run_id prefix)
+uv run weekly-menu telemetry show
+uv run weekly-menu telemetry show <trace_id_or_run_id_prefix>
+
+# Summarize locally collected OpenTelemetry metrics (latency histograms, calls, cache hits, swaps)
+uv run weekly-menu telemetry metrics
+
+# Stream spans & metrics directly to stderr as JSONL (stdout stays clean)
+uv run --env-file .env weekly-menu plan --format json --otel-exporter console > out/menu.json
+
+# Disable local OTel export for a run (trace_id/span_id log correlation still works)
+uv run --env-file .env weekly-menu plan --otel-exporter none
+
+# Opt in to recording prompt & completion span events
+uv run --env-file .env weekly-menu --otel-capture-content plan
+```
+
+All `telemetry` subcommands also support `--format json` and `--file <path>`.
 
 ## Project Structure
 
@@ -176,9 +209,11 @@ Every JSON log line includes `timestamp` (UTC ISO-8601), `severity`, `logger`, `
 ├── templates/
 │   └── preferences.md           # Starter preferences template for `prefs init`
 ├── src/weekly_menu/
-│   ├── cli.py                   # Typer CLI & stderr progress reporter
+│   ├── cli.py                   # Typer CLI, stderr progress & telemetry viewer commands
 │   ├── config.py                # Pydantic Settings
-│   ├── logging_utils.py         # Structured JSON Lines formatter & run_id context
+│   ├── logging_utils.py         # Structured JSON Lines formatter with run & OTel trace correlation
+│   ├── telemetry.py             # Standalone local OpenTelemetry exporters, spans & metrics
+│   ├── telemetry_view.py        # Local JSONL telemetry reader & Rich waterfall/metrics renderer
 │   ├── schemas.py               # Shared strict Pydantic models
 │   ├── orchestrator.py          # ADK Runner wrapper, fan-out, caching & swap loop
 │   ├── formatter.py             # Markdown and JSON renderers

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from collections.abc import Iterator
@@ -12,9 +13,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import typer
+from opentelemetry.trace import Status, StatusCode
 from rich.console import Console
 from rich.markup import escape
-from rich.status import Status
+from rich.status import Status as RichStatus
 
 from weekly_menu.config import get_settings
 from weekly_menu.formatter import render_json, render_markdown, render_single_recipe_markdown
@@ -28,6 +30,23 @@ from weekly_menu.logging_utils import (
 from weekly_menu.orchestrator import ProgressCallback, WeeklyMenuOrchestrator
 from weekly_menu.schemas import DayOfWeek, MealSlot
 from weekly_menu.storage import LocalFileStateStore, PreferencesNotFoundError
+from weekly_menu.telemetry import (
+    OtelExporter,
+    configure_telemetry,
+    record_command_duration,
+    set_span_attributes,
+    shutdown_telemetry,
+    start_span,
+)
+from weekly_menu.telemetry_view import (
+    aggregate_metrics,
+    load_jsonl,
+    render_metrics_table,
+    render_trace_waterfall,
+    render_traces_table,
+    select_trace_spans,
+    summarize_traces,
+)
 
 app = typer.Typer(
     name="weekly-menu",
@@ -39,7 +58,13 @@ prefs_app = typer.Typer(
     help="Manage local data/preferences.md.",
     no_args_is_help=True,
 )
+telemetry_app = typer.Typer(
+    name="telemetry",
+    help="Inspect local OpenTelemetry traces and metrics without external tools.",
+    no_args_is_help=True,
+)
 app.add_typer(prefs_app, name="prefs")
+app.add_typer(telemetry_app, name="telemetry")
 
 console = Console()
 err_console = Console(stderr=True)
@@ -51,6 +76,10 @@ class _RootLogOptions:
     log_format: LogFormat | None = None
     log_level: str | None = None
     log_file: Path | None = None
+    otel_exporter: OtelExporter | None = None
+    otel_traces_file: Path | None = None
+    otel_metrics_file: Path | None = None
+    otel_capture_content: bool | None = None
 
 
 class _CliProgressReporter:
@@ -60,7 +89,7 @@ class _CliProgressReporter:
         self._console = target_console
         self._quiet = quiet
         self._start = time.monotonic()
-        self._status: Status | None = None
+        self._status: RichStatus | None = None
 
     def __enter__(self) -> _CliProgressReporter:
         self._start = time.monotonic()
@@ -90,15 +119,20 @@ class _CliProgressReporter:
             self._status.update(f"[cyan]{safe_msg}[/cyan]")
 
 
-def _resolve_log_options(
+def _resolve_observability_options(
     ctx: typer.Context,
     *,
     log_format: LogFormat | None = None,
     log_level: str | None = None,
     log_file: Path | None = None,
-) -> tuple[LogFormat, str, Path | None]:
+    otel_exporter: OtelExporter | None = None,
+    otel_traces_file: Path | None = None,
+    otel_metrics_file: Path | None = None,
+    otel_capture_content: bool | None = None,
+) -> tuple[LogFormat, str, Path | None, OtelExporter, Path, Path, str, bool]:
     settings = get_settings()
     root_opts = ctx.find_object(_RootLogOptions) or _RootLogOptions()
+
     resolved_format: LogFormat = (
         log_format
         if log_format is not None
@@ -115,7 +149,39 @@ def _resolve_log_options(
         resolved_file = root_opts.log_file
     else:
         resolved_file = settings.weekly_menu_log_file
-    return resolved_format, resolved_level, resolved_file
+
+    resolved_exporter: OtelExporter = (
+        otel_exporter
+        if otel_exporter is not None
+        else (root_opts.otel_exporter or settings.weekly_menu_otel_exporter)
+    )
+    resolved_traces = (
+        otel_traces_file
+        if otel_traces_file is not None
+        else (root_opts.otel_traces_file or settings.otel_traces_path)
+    )
+    resolved_metrics = (
+        otel_metrics_file
+        if otel_metrics_file is not None
+        else (root_opts.otel_metrics_file or settings.otel_metrics_path)
+    )
+    if otel_capture_content is not None:
+        resolved_capture = otel_capture_content
+    elif root_opts.otel_capture_content is not None:
+        resolved_capture = root_opts.otel_capture_content
+    else:
+        resolved_capture = settings.weekly_menu_otel_capture_content
+
+    return (
+        resolved_format,
+        resolved_level,
+        resolved_file,
+        resolved_exporter,
+        resolved_traces,
+        resolved_metrics,
+        settings.weekly_menu_otel_service_name,
+        resolved_capture,
+    )
 
 
 @contextmanager
@@ -126,71 +192,125 @@ def _cli_logging_session(
     log_format: LogFormat | None = None,
     log_level: str | None = None,
     log_file: Path | None = None,
+    otel_exporter: OtelExporter | None = None,
+    otel_traces_file: Path | None = None,
+    otel_metrics_file: Path | None = None,
+    otel_capture_content: bool | None = None,
     quiet: bool = False,
     meta: dict[str, Any] | None = None,
 ) -> Iterator[tuple[_CliProgressReporter, LogFormat]]:
-    resolved_format, resolved_level, resolved_file = _resolve_log_options(
+    (
+        resolved_format,
+        resolved_level,
+        resolved_file,
+        resolved_exporter,
+        resolved_traces,
+        resolved_metrics,
+        service_name,
+        resolved_capture,
+    ) = _resolve_observability_options(
         ctx,
         log_format=log_format,
         log_level=log_level,
         log_file=log_file,
+        otel_exporter=otel_exporter,
+        otel_traces_file=otel_traces_file,
+        otel_metrics_file=otel_metrics_file,
+        otel_capture_content=otel_capture_content,
     )
     configure_logging(
         log_format=resolved_format,
         log_level=resolved_level,
         log_file=resolved_file,
     )
+    configure_telemetry(
+        exporter=resolved_exporter,
+        traces_file=resolved_traces,
+        metrics_file=resolved_metrics,
+        service_name=service_name,
+        capture_content=resolved_capture,
+    )
     started = time.monotonic()
-    # Suppress Rich stderr output when stderr is emitting structured JSON Lines.
+    # Suppress Rich stderr progress when stderr is emitting structured JSON Lines.
     progress = _CliProgressReporter(
         err_console,
         quiet=quiet or resolved_format == "json",
     )
+    span_name = f"weekly_menu.cli.{command.replace(' ', '_')}"
     try:
-        with log_run_context(command):
-            log_event(
-                logger,
-                logging.INFO,
-                "cli.command.start",
-                f"Running weekly-menu {command}",
-                log_format=resolved_format,
-                log_level=resolved_level,
-                log_file=str(resolved_file) if resolved_file is not None else None,
-                **(meta or {}),
-            )
+        with log_run_context(command) as run_id:
+            exit_exc: typer.Exit | None = None
             try:
-                yield progress, resolved_format
-            except typer.Exit as exc:
-                duration_ms = round((time.monotonic() - started) * 1000, 1)
-                if exc.exit_code == 0:
+                span_attrs: dict[str, Any] = {
+                    "weekly_menu.run_id": run_id,
+                    "weekly_menu.command": command,
+                    "weekly_menu.otel_exporter": resolved_exporter,
+                    **{f"weekly_menu.{k}": v for k, v in (meta or {}).items()},
+                }
+                with start_span(span_name, attributes=span_attrs) as root_span:
                     log_event(
                         logger,
                         logging.INFO,
-                        "cli.command.complete",
-                        f"Finished weekly-menu {command}",
-                        duration_ms=duration_ms,
+                        "cli.command.start",
+                        f"Running weekly-menu {command}",
+                        log_format=resolved_format,
+                        log_level=resolved_level,
+                        log_file=str(resolved_file) if resolved_file is not None else None,
+                        otel_exporter=resolved_exporter,
+                        **(meta or {}),
                     )
-                raise
-            except Exception:
-                duration_ms = round((time.monotonic() - started) * 1000, 1)
-                log_event(
-                    logger,
-                    logging.ERROR,
-                    "cli.command.error",
-                    f"Unhandled error in weekly-menu {command}",
-                    exc_info=True,
-                    duration_ms=duration_ms,
-                )
-                raise
-            else:
-                duration_ms = round((time.monotonic() - started) * 1000, 1)
-                log_event(
-                    logger,
-                    logging.INFO,
-                    "cli.command.complete",
-                    f"Finished weekly-menu {command}",
-                    duration_ms=duration_ms,
-                )
+                    try:
+                        yield progress, resolved_format
+                    except typer.Exit as exc:
+                        exit_exc = exc
+                        duration_ms = round((time.monotonic() - started) * 1000, 1)
+                        if exc.exit_code == 0:
+                            record_command_duration(command, duration_ms, status="ok")
+                            log_event(
+                                logger,
+                                logging.INFO,
+                                "cli.command.complete",
+                                f"Finished weekly-menu {command}",
+                                duration_ms=duration_ms,
+                            )
+                        else:
+                            cause = exc.__cause__
+                            err_type = type(cause).__name__ if cause is not None else "Exit"
+                            err_msg = (
+                                str(cause) if cause is not None else f"exit code {exc.exit_code}"
+                            )
+                            set_span_attributes(root_span, {"error.type": err_type})
+                            if cause is not None:
+                                root_span.record_exception(cause)
+                            root_span.set_status(Status(StatusCode.ERROR, err_msg))
+                            record_command_duration(command, duration_ms, status="error")
+                    except Exception:
+                        duration_ms = round((time.monotonic() - started) * 1000, 1)
+                        record_command_duration(command, duration_ms, status="error")
+                        log_event(
+                            logger,
+                            logging.ERROR,
+                            "cli.command.error",
+                            f"Unhandled error in weekly-menu {command}",
+                            exc_info=True,
+                            duration_ms=duration_ms,
+                        )
+                        raise
+                    else:
+                        duration_ms = round((time.monotonic() - started) * 1000, 1)
+                        record_command_duration(command, duration_ms, status="ok")
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            "cli.command.complete",
+                            f"Finished weekly-menu {command}",
+                            duration_ms=duration_ms,
+                        )
+            finally:
+                # Flush telemetry while run_id & command ContextVars are still active.
+                shutdown_telemetry()
+            if exit_exc is not None:
+                raise exit_exc
     finally:
         shutdown_logging()
 
@@ -280,12 +400,37 @@ def main(
         "--log-file",
         help="Append structured JSON Lines logs to this file path.",
     ),
+    otel_exporter: OtelExporter | None = typer.Option(
+        None,
+        "--otel-exporter",
+        case_sensitive=False,
+        help="Local OpenTelemetry exporter: file, console, both, or none.",
+    ),
+    otel_traces_file: Path | None = typer.Option(
+        None,
+        "--otel-traces-file",
+        help="Path for local JSONL traces (default: <data_dir>/telemetry/traces.jsonl).",
+    ),
+    otel_metrics_file: Path | None = typer.Option(
+        None,
+        "--otel-metrics-file",
+        help="Path for local JSONL metrics (default: <data_dir>/telemetry/metrics.jsonl).",
+    ),
+    otel_capture_content: bool | None = typer.Option(
+        None,
+        "--otel-capture-content/--no-otel-capture-content",
+        help="Record prompt and completion content events on agent OpenTelemetry spans.",
+    ),
 ) -> None:
     """Weekly menu planner CLI."""
     ctx.obj = _RootLogOptions(
         log_format=log_format,
         log_level=log_level,
         log_file=log_file,
+        otel_exporter=otel_exporter,
+        otel_traces_file=otel_traces_file,
+        otel_metrics_file=otel_metrics_file,
+        otel_capture_content=otel_capture_content,
     )
 
 
@@ -324,12 +469,28 @@ def plan(
         None,
         "--log-level",
         case_sensitive=False,
-        help="Structured log verbosity (DEBUG includes prompts/responses).",
+        help="Structured log verbosity (DEBUG includes full prompts/responses).",
     ),
     log_file: Path | None = typer.Option(
         None,
         "--log-file",
         help="Append structured JSON Lines logs to this file path.",
+    ),
+    otel_exporter: OtelExporter | None = typer.Option(
+        None,
+        "--otel-exporter",
+        case_sensitive=False,
+        help="Local OpenTelemetry exporter: file, console, both, or none.",
+    ),
+    otel_traces_file: Path | None = typer.Option(
+        None,
+        "--otel-traces-file",
+        help="Path for local JSONL OpenTelemetry traces.",
+    ),
+    otel_metrics_file: Path | None = typer.Option(
+        None,
+        "--otel-metrics-file",
+        help="Path for local JSONL OpenTelemetry metrics.",
     ),
 ) -> None:
     """Generate a verified 21-meal weekly plan."""
@@ -339,6 +500,9 @@ def plan(
         log_format=log_format,
         log_level=log_level,
         log_file=log_file,
+        otel_exporter=otel_exporter,
+        otel_traces_file=otel_traces_file,
+        otel_metrics_file=otel_metrics_file,
         quiet=quiet,
         meta={
             "week": week,
@@ -410,12 +574,28 @@ def find(
         None,
         "--log-level",
         case_sensitive=False,
-        help="Structured log verbosity (DEBUG includes prompts/responses).",
+        help="Structured log verbosity (DEBUG includes full prompts/responses).",
     ),
     log_file: Path | None = typer.Option(
         None,
         "--log-file",
         help="Append structured JSON Lines logs to this file path.",
+    ),
+    otel_exporter: OtelExporter | None = typer.Option(
+        None,
+        "--otel-exporter",
+        case_sensitive=False,
+        help="Local OpenTelemetry exporter: file, console, both, or none.",
+    ),
+    otel_traces_file: Path | None = typer.Option(
+        None,
+        "--otel-traces-file",
+        help="Path for local JSONL OpenTelemetry traces.",
+    ),
+    otel_metrics_file: Path | None = typer.Option(
+        None,
+        "--otel-metrics-file",
+        help="Path for local JSONL OpenTelemetry metrics.",
     ),
 ) -> None:
     """Search a single native-language recipe, translate to English, and convert to metric."""
@@ -425,6 +605,9 @@ def find(
         log_format=log_format,
         log_level=log_level,
         log_file=log_file,
+        otel_exporter=otel_exporter,
+        otel_traces_file=otel_traces_file,
+        otel_metrics_file=otel_metrics_file,
         quiet=quiet,
         meta={
             "dish": dish,
@@ -478,12 +661,28 @@ def swap(
         None,
         "--log-level",
         case_sensitive=False,
-        help="Structured log verbosity (DEBUG includes prompts/responses).",
+        help="Structured log verbosity (DEBUG includes full prompts/responses).",
     ),
     log_file: Path | None = typer.Option(
         None,
         "--log-file",
         help="Append structured JSON Lines logs to this file path.",
+    ),
+    otel_exporter: OtelExporter | None = typer.Option(
+        None,
+        "--otel-exporter",
+        case_sensitive=False,
+        help="Local OpenTelemetry exporter: file, console, both, or none.",
+    ),
+    otel_traces_file: Path | None = typer.Option(
+        None,
+        "--otel-traces-file",
+        help="Path for local JSONL OpenTelemetry traces.",
+    ),
+    otel_metrics_file: Path | None = typer.Option(
+        None,
+        "--otel-metrics-file",
+        help="Path for local JSONL OpenTelemetry metrics.",
     ),
 ) -> None:
     """Replace a single meal slot in the latest weekly plan."""
@@ -493,6 +692,9 @@ def swap(
         log_format=log_format,
         log_level=log_level,
         log_file=log_file,
+        otel_exporter=otel_exporter,
+        otel_traces_file=otel_traces_file,
+        otel_metrics_file=otel_metrics_file,
         quiet=quiet,
         meta={"day": day, "slot": slot, "output_format": fmt},
     ) as (progress, resolved_format):
@@ -529,6 +731,22 @@ def prefs_init(
         "--log-file",
         help="Append structured JSON Lines logs to this file path.",
     ),
+    otel_exporter: OtelExporter | None = typer.Option(
+        None,
+        "--otel-exporter",
+        case_sensitive=False,
+        help="Local OpenTelemetry exporter: file, console, both, or none.",
+    ),
+    otel_traces_file: Path | None = typer.Option(
+        None,
+        "--otel-traces-file",
+        help="Path for local JSONL OpenTelemetry traces.",
+    ),
+    otel_metrics_file: Path | None = typer.Option(
+        None,
+        "--otel-metrics-file",
+        help="Path for local JSONL OpenTelemetry metrics.",
+    ),
 ) -> None:
     """Copy the starter preferences.md template into the local data folder."""
     with _cli_logging_session(
@@ -537,6 +755,9 @@ def prefs_init(
         log_format=log_format,
         log_level=log_level,
         log_file=log_file,
+        otel_exporter=otel_exporter,
+        otel_traces_file=otel_traces_file,
+        otel_metrics_file=otel_metrics_file,
         quiet=True,
         meta={"force": force},
     ) as (_, resolved_format):
@@ -567,6 +788,22 @@ def prefs_show(
         "--log-file",
         help="Append structured JSON Lines logs to this file path.",
     ),
+    otel_exporter: OtelExporter | None = typer.Option(
+        None,
+        "--otel-exporter",
+        case_sensitive=False,
+        help="Local OpenTelemetry exporter: file, console, both, or none.",
+    ),
+    otel_traces_file: Path | None = typer.Option(
+        None,
+        "--otel-traces-file",
+        help="Path for local JSONL OpenTelemetry traces.",
+    ),
+    otel_metrics_file: Path | None = typer.Option(
+        None,
+        "--otel-metrics-file",
+        help="Path for local JSONL OpenTelemetry metrics.",
+    ),
 ) -> None:
     """Print raw preferences.md and currently cached parsed rules."""
     with _cli_logging_session(
@@ -575,6 +812,9 @@ def prefs_show(
         log_format=log_format,
         log_level=log_level,
         log_file=log_file,
+        otel_exporter=otel_exporter,
+        otel_traces_file=otel_traces_file,
+        otel_metrics_file=otel_metrics_file,
         quiet=True,
     ) as (_, resolved_format):
         try:
@@ -615,6 +855,22 @@ def prefs_parse(
         "--log-file",
         help="Append structured JSON Lines logs to this file path.",
     ),
+    otel_exporter: OtelExporter | None = typer.Option(
+        None,
+        "--otel-exporter",
+        case_sensitive=False,
+        help="Local OpenTelemetry exporter: file, console, both, or none.",
+    ),
+    otel_traces_file: Path | None = typer.Option(
+        None,
+        "--otel-traces-file",
+        help="Path for local JSONL OpenTelemetry traces.",
+    ),
+    otel_metrics_file: Path | None = typer.Option(
+        None,
+        "--otel-metrics-file",
+        help="Path for local JSONL OpenTelemetry metrics.",
+    ),
 ) -> None:
     """Dry-run PreferencesParserAgent on your current preferences.md."""
     with _cli_logging_session(
@@ -623,6 +879,9 @@ def prefs_parse(
         log_format=log_format,
         log_level=log_level,
         log_file=log_file,
+        otel_exporter=otel_exporter,
+        otel_traces_file=otel_traces_file,
+        otel_metrics_file=otel_metrics_file,
         quiet=quiet,
     ) as (progress, resolved_format):
         try:
@@ -634,3 +893,101 @@ def prefs_parse(
 
         console.print(f"[bold]ParsedPreferences[/bold] (dry-run for sha256: {digest[:12]}...):")
         typer.echo(render_json(parsed))
+
+
+@telemetry_app.command("traces")
+def telemetry_traces(
+    limit: int = typer.Option(20, "--limit", min=1, help="Maximum recent traces to show."),
+    file: Path | None = typer.Option(
+        None,
+        "--file",
+        help="Path to local JSONL traces file (defaults to configured traces path).",
+    ),
+    fmt: Literal["text", "json"] = typer.Option(
+        "text",
+        "--format",
+        help="Output format: text (Rich table) or json.",
+    ),
+) -> None:
+    """List recent locally recorded OpenTelemetry traces."""
+    target = file or get_settings().otel_traces_path
+    spans = load_jsonl(target)
+    summaries = summarize_traces(spans)
+    if fmt == "json":
+        typer.echo(json.dumps(summaries[:limit], indent=2, ensure_ascii=False))
+        return
+    if not summaries:
+        console.print(f"No traces found at [dim]{target}[/dim].")
+        return
+    render_traces_table(summaries, limit=limit, target_console=console)
+
+
+@telemetry_app.command("show")
+def telemetry_show(
+    trace_id: str | None = typer.Argument(
+        None,
+        help="Trace ID or run ID prefix (defaults to the most recent trace).",
+    ),
+    file: Path | None = typer.Option(
+        None,
+        "--file",
+        help="Path to local JSONL traces file (defaults to configured traces path).",
+    ),
+    fmt: Literal["text", "json"] = typer.Option(
+        "text",
+        "--format",
+        help="Output format: text (Rich span waterfall) or json.",
+    ),
+) -> None:
+    """Render the nested span waterfall for a local OpenTelemetry trace."""
+    target = file or get_settings().otel_traces_path
+    spans = load_jsonl(target)
+    try:
+        resolved_id, selected = select_trace_spans(spans, trace_id)
+    except ValueError as exc:
+        err_console.print(f"[red]Error:[/red] {exc} (file: {target})")
+        raise typer.Exit(code=1) from exc
+
+    if fmt == "json":
+        typer.echo(
+            json.dumps(
+                {"trace_id": resolved_id, "spans": selected},
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        return
+    render_trace_waterfall(resolved_id, selected, target_console=console)
+
+
+@telemetry_app.command("metrics")
+def telemetry_metrics(
+    limit: int | None = typer.Option(
+        None,
+        "--limit",
+        min=1,
+        help="Aggregate only the N most recent metric snapshots (default: all).",
+    ),
+    file: Path | None = typer.Option(
+        None,
+        "--file",
+        help="Path to local JSONL metrics file (defaults to configured metrics path).",
+    ),
+    fmt: Literal["text", "json"] = typer.Option(
+        "text",
+        "--format",
+        help="Output format: text (Rich table) or json.",
+    ),
+) -> None:
+    """Summarize locally recorded OpenTelemetry metrics."""
+    target = file or get_settings().otel_metrics_path
+    snapshots = load_jsonl(target)
+    rows = aggregate_metrics(snapshots, limit=limit)
+    if fmt == "json":
+        typer.echo(json.dumps(rows, indent=2, ensure_ascii=False))
+        return
+    if not rows:
+        console.print(f"No metrics found at [dim]{target}[/dim].")
+        return
+    used_count = len(snapshots[-limit:]) if limit is not None else len(snapshots)
+    render_metrics_table(rows, snapshot_count=used_count, target_console=console)

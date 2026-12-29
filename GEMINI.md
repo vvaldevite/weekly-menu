@@ -67,7 +67,10 @@ flowchart TD
 
 ## Key Modules & CLI Commands
 
-- `src/weekly_menu/config.py` — Pydantic Settings (`WEEKLY_MENU_DATA_DIR`, Vertex AI config, models, concurrency, thresholds).
+- `src/weekly_menu/config.py` — Pydantic Settings (`WEEKLY_MENU_DATA_DIR`, Vertex AI config, models, concurrency, thresholds, logging & local OTel settings).
+- `src/weekly_menu/logging_utils.py` — Structured JSON Lines logging with `run_id` and OpenTelemetry `trace_id`/`span_id` correlation.
+- `src/weekly_menu/telemetry.py` — Standalone local OpenTelemetry providers, JSONL span/metric exporters (zero external collector), and span/metric helpers.
+- `src/weekly_menu/telemetry_view.py` — Local JSONL trace/metric reader and Rich terminal waterfall/table renderer.
 - `src/weekly_menu/schemas.py` — Strict Pydantic models shared by all layers.
 - `src/weekly_menu/storage/` — `StateStore` Protocol and `LocalFileStateStore`.
 - `src/weekly_menu/agents/` — `prefs_parser`, `planner`, `recipe_search`, `recipe_translate`, `verifier`.
@@ -80,6 +83,9 @@ flowchart TD
   - `weekly-menu prefs init [--force]`
   - `weekly-menu prefs show`
   - `weekly-menu prefs parse`
+  - `weekly-menu telemetry traces [--limit N] [--file PATH] [--format text|json]`
+  - `weekly-menu telemetry show [TRACE_ID] [--file PATH] [--format text|json]`
+  - `weekly-menu telemetry metrics [--limit N] [--file PATH] [--format text|json]`
 
 ## Testing & Verification Conventions
 
