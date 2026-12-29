@@ -1,0 +1,779 @@
+"""Orchestrator coordinating ADK agents, caching, bounded parallelism, verification, and swaps."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import uuid
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Protocol, TypeVar
+
+from google.adk.agents import LlmAgent
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+from pydantic import BaseModel
+
+from weekly_menu.agents import (
+    NATIVE_RECIPE_KEYWORDS,
+    build_planner_agent,
+    build_prefs_parser_agent,
+    build_recipe_search_agent,
+    build_recipe_translate_agent,
+    build_semantic_verifier_agent,
+    build_swap_agent,
+    extract_grounding_urls,
+    verify_deterministic,
+)
+from weekly_menu.config import Settings
+from weekly_menu.schemas import (
+    DayOfWeek,
+    DishMetadata,
+    MacroProfile,
+    MealSlot,
+    MemoryDocument,
+    MenuHistoryEntry,
+    ParsedPreferences,
+    PlannedMeal,
+    RecipeResult,
+    ResolvedMeal,
+    VerificationIssue,
+    VerificationReport,
+    WeeklyPlanDraft,
+    WeeklyPlanResult,
+)
+from weekly_menu.storage import StateStore
+
+T = TypeVar("T", bound=BaseModel)
+ProgressCallback = Callable[[str], None]
+
+APP_NAME = "weekly_menu"
+USER_ID = "local_user"
+_CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def slugify_recipe_key(origin_country: str, dish_name: str) -> str:
+    """Build a stable lowercase kebab-case slug for caching/deduplication."""
+    raw = f"{origin_country}-{dish_name}".lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", raw).strip("-")
+    return slug or "dish"
+
+
+def _strip_code_fence(text: str) -> str:
+    match = _CODE_FENCE_RE.match(text)
+    return match.group(1) if match else text.strip()
+
+
+def _default_week_start() -> str:
+    """Return the upcoming Monday (or today if Monday) in YYYY-MM-DD."""
+    today = date.today()
+    days_until_monday = (7 - today.weekday()) % 7
+    if days_until_monday == 0:
+        return today.isoformat()
+    return (today + timedelta(days=days_until_monday)).isoformat()
+
+
+def sanitize_source_url(recipe: RecipeResult, verified_urls: list[str]) -> RecipeResult:
+    """Ensure source_url is strictly grounded in verified_urls (never hallucinated)."""
+    deduped = list(dict.fromkeys(verified_urls))
+    chosen = (
+        recipe.source_url
+        if recipe.source_url in deduped
+        else (deduped[0] if deduped else None)
+    )
+    return recipe.model_copy(
+        update={
+            "verified_source_urls": deduped,
+            "source_url": chosen,
+        }
+    )
+
+
+class AgentRunnerProtocol(Protocol):
+    """Abstraction over ADK Runner so unit tests can mock agent calls cleanly."""
+
+    async def run_text(self, agent: LlmAgent, prompt: str) -> tuple[str, list[str]]:
+        """Execute an agent and return (response_text, grounding_urls)."""
+        ...
+
+    async def run_structured(
+        self,
+        agent: LlmAgent,
+        prompt: str,
+        schema: type[T],
+    ) -> T:
+        """Execute an agent with output_schema and return a validated Pydantic model."""
+        ...
+
+
+class AdkAgentRunner:
+    """Executes Google ADK LlmAgents with ephemeral InMemorySessionService sessions."""
+
+    def __init__(self, app_name: str = APP_NAME, user_id: str = USER_ID) -> None:
+        self.app_name = app_name
+        self.user_id = user_id
+
+    async def run_text(self, agent: LlmAgent, prompt: str) -> tuple[str, list[str]]:
+        session_service = InMemorySessionService()
+        session_id = f"{agent.name}-{uuid.uuid4().hex}"
+        await session_service.create_session(
+            app_name=self.app_name,
+            user_id=self.user_id,
+            session_id=session_id,
+        )
+        runner = Runner(
+            agent=agent,
+            app_name=self.app_name,
+            session_service=session_service,
+        )
+        message = types.Content(role="user", parts=[types.Part(text=prompt)])
+
+        text_chunks: list[str] = []
+        grounding_urls: list[str] = []
+        seen_urls: set[str] = set()
+
+        async for event in runner.run_async(
+            user_id=self.user_id,
+            session_id=session_id,
+            new_message=message,
+        ):
+            for url in extract_grounding_urls(event):
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    grounding_urls.append(url)
+            content = getattr(event, "content", None)
+            parts = getattr(content, "parts", None) or []
+            if getattr(event, "is_final_response", lambda: False)():
+                for part in parts:
+                    part_text = getattr(part, "text", None)
+                    if part_text:
+                        text_chunks.append(part_text)
+
+        return "\n".join(text_chunks).strip(), grounding_urls
+
+    async def run_structured(
+        self,
+        agent: LlmAgent,
+        prompt: str,
+        schema: type[T],
+    ) -> T:
+        raw_text, _ = await self.run_text(agent, prompt)
+        cleaned = _strip_code_fence(raw_text)
+        return schema.model_validate_json(cleaned)
+
+
+class WeeklyMenuOrchestrator:
+    """Coordinates preference parsing, 21-meal planning, recipe search, verification, and swaps."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        store: StateStore,
+        agent_runner: AgentRunnerProtocol | None = None,
+        *,
+        template_path: Path | None = None,
+        on_progress: ProgressCallback | None = None,
+    ) -> None:
+        self.settings = settings
+        self.store = store
+        self.agent_runner = agent_runner or AdkAgentRunner()
+        self.template_path = template_path or (
+            Path(__file__).resolve().parents[2] / "templates" / "preferences.md"
+        )
+        self._on_progress = on_progress
+
+    def _emit(self, message: str) -> None:
+        if self._on_progress is not None:
+            self._on_progress(message)
+
+    @staticmethod
+    def _format_recipe_status_summary(recipe: RecipeResult) -> str:
+        macros = recipe.metadata.macros
+        bits: list[str] = [recipe.metadata.origin_country]
+        if macros.carbs_g is not None:
+            bits.append(f"~{macros.carbs_g:g}g C")
+        if macros.protein_g is not None:
+            bits.append(f"~{macros.protein_g:g}g P")
+        return ", ".join(bits)
+
+    def init_preferences(self, *, force: bool = False) -> Path:
+        """Copy starter preferences.md template into the local data directory."""
+        target = self.settings.preferences_path
+        if target.exists() and not force:
+            raise FileExistsError(
+                f"Preferences file already exists at '{target}'. Pass --force to overwrite."
+            )
+        if not self.template_path.exists():
+            raise FileNotFoundError(f"Starter template not found at '{self.template_path}'.")
+        content = self.template_path.read_text(encoding="utf-8")
+        self.store.save_preferences_md(content)
+        return target
+
+    def show_preferences(self) -> tuple[str, str, MemoryDocument]:
+        """Return raw preferences.md, its SHA-256 hash, and current memory.json."""
+        raw_md, digest = self.store.load_preferences_md()
+        memory = self.store.load_memory()
+        return raw_md, digest, memory
+
+    async def _ensure_parsed_preferences(
+        self,
+        raw_md: str,
+        digest: str,
+        memory: MemoryDocument,
+        *,
+        force: bool = False,
+    ) -> tuple[ParsedPreferences, bool]:
+        """Return (parsed_preferences, cache_hit). Re-parses only when hash changed."""
+        if not force and memory.preferences_sha256 == digest:
+            self._emit(
+                f"Preferences unchanged (sha256 {digest[:8]}); using cached parsed rules."
+            )
+            return memory.parsed_preferences, True
+
+        self._emit(
+            f"Parsing preferences.md (sha256 {digest[:8]}) with "
+            f"PreferencesParserAgent ({self.settings.gemini_planner_model})..."
+        )
+        parser_agent = build_prefs_parser_agent(
+            self.settings.gemini_planner_model,
+            default_low_carb_max_g=self.settings.default_low_carb_max_g,
+        )
+        prompt = f"Parse the following preferences.md document:\n\n{raw_md}"
+        parsed = await self.agent_runner.run_structured(
+            parser_agent,
+            prompt,
+            ParsedPreferences,
+        )
+        self._emit(
+            f"Parsed preferences: {len(parsed.dietary_restrictions)} restriction(s), "
+            f"{len(parsed.allergies)} allergy(ies), {len(parsed.slot_rules)} slot rule(s)."
+        )
+        return parsed, False
+
+    async def parse_preferences_dry_run(self) -> tuple[str, ParsedPreferences, bool]:
+        """Preview how PreferencesParserAgent interprets current preferences.md."""
+        raw_md, digest = self.store.load_preferences_md()
+        memory = self.store.load_memory()
+        parsed, cache_hit = await self._ensure_parsed_preferences(
+            raw_md,
+            digest,
+            memory,
+            force=True,
+        )
+        return digest, parsed, cache_hit
+
+    async def _run_recipe_pipeline(
+        self,
+        planned: PlannedMeal,
+        servings: int,
+        *,
+        progress_prefix: str = "",
+    ) -> RecipeResult:
+        """Isolated native-language search -> structured English metric extraction."""
+        lang = planned.metadata.origin_language.lower()
+        keyword = NATIVE_RECIPE_KEYWORDS.get(lang, "recipe")
+        dish_label = (
+            f"{planned.english_name} ({planned.native_name})"
+            if planned.native_name and planned.native_name != planned.english_name
+            else planned.english_name
+        )
+
+        self._emit(f"{progress_prefix}Searching recipe ({lang}): {dish_label}...")
+        search_agent = build_recipe_search_agent(self.settings.gemini_search_model)
+        search_prompt = (
+            f"Find an authentic recipe for:\n"
+            f"- English name: {planned.english_name}\n"
+            f"- Native name: {planned.native_name}\n"
+            f"- Origin country: {planned.metadata.origin_country}\n"
+            f"- Cuisine: {planned.metadata.cuisine}\n"
+            f"- Origin language (ISO 639-1): {lang}\n"
+            f"- Suggested native recipe keyword: {keyword}\n"
+            f"- Target servings: {servings}\n"
+        )
+        raw_findings, verified_urls = await self.agent_runner.run_text(search_agent, search_prompt)
+
+        self._emit(
+            f"{progress_prefix}Translating to English & metric: {planned.english_name} "
+            f"({len(verified_urls)} source URL(s))..."
+        )
+        translate_agent = build_recipe_translate_agent(self.settings.gemini_translate_model)
+        translate_prompt = json.dumps(
+            {
+                "recipe_key": planned.recipe_key,
+                "target_servings": servings,
+                "planned_metadata": planned.metadata.model_dump(mode="json"),
+                "verified_source_urls": verified_urls,
+                "raw_recipe_findings": raw_findings,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        recipe = await self.agent_runner.run_structured(
+            translate_agent,
+            translate_prompt,
+            RecipeResult,
+        )
+        recipe = sanitize_source_url(recipe, verified_urls)
+        fallback = recipe.fallback_to_english or ("ENGLISH_FALLBACK_USED" in raw_findings)
+        return recipe.model_copy(
+            update={
+                "recipe_key": planned.recipe_key,
+                "fallback_to_english": fallback,
+                "cached": False,
+                "fetched_at": datetime.now(UTC),
+            }
+        )
+
+    async def find_recipe(
+        self,
+        dish_name: str,
+        origin_country: str,
+        origin_language: str,
+        *,
+        cuisine: str | None = None,
+        native_name: str | None = None,
+        save_to_cache: bool = True,
+        refresh_cache: bool = False,
+    ) -> RecipeResult:
+        """Search, translate, metric-normalize, and cache a single recipe."""
+        memory = self.store.load_memory()
+        recipe_key = slugify_recipe_key(origin_country, dish_name)
+        if not refresh_cache and recipe_key in memory.recipe_cache:
+            self._emit(f"Recipe '{recipe_key}' loaded from cache.")
+            cached = memory.recipe_cache[recipe_key]
+            return cached.model_copy(update={"cached": True})
+
+        planned = PlannedMeal(
+            day="monday",
+            slot="dinner",
+            recipe_key=recipe_key,
+            english_name=dish_name,
+            native_name=native_name or dish_name,
+            metadata=DishMetadata(
+                origin_country=origin_country,
+                cuisine=cuisine or origin_country,
+                origin_language=origin_language,
+                macros=MacroProfile(primary_macro="balanced"),
+            ),
+            estimated_minutes=30,
+            requires_recipe_search=True,
+        )
+        servings = memory.parsed_preferences.servings or 2
+        recipe = await self._run_recipe_pipeline(planned, servings)
+        self._emit(
+            f"Recipe ready: {recipe.english_title} "
+            f"({self._format_recipe_status_summary(recipe)})."
+        )
+
+        if save_to_cache:
+            memory.recipe_cache[recipe_key] = recipe
+            self.store.save_memory(memory)
+            self._emit(f"Saved '{recipe_key}' to {self.settings.memory_path}.")
+        return recipe
+
+    async def _fetch_unique_recipes(
+        self,
+        meals: list[PlannedMeal],
+        memory: MemoryDocument,
+        servings: int,
+        *,
+        refresh_cache: bool = False,
+    ) -> dict[str, RecipeResult]:
+        """Deduplicate recipe_keys and fetch uncached recipes with bounded concurrency."""
+        unique_meals: dict[str, PlannedMeal] = {}
+        for meal in meals:
+            if meal.requires_recipe_search and meal.recipe_key not in unique_meals:
+                unique_meals[meal.recipe_key] = meal
+
+        results: dict[str, RecipeResult] = {}
+        to_fetch: list[PlannedMeal] = []
+        for key, meal in unique_meals.items():
+            if not refresh_cache and key in memory.recipe_cache:
+                results[key] = memory.recipe_cache[key].model_copy(update={"cached": True})
+            else:
+                to_fetch.append(meal)
+
+        cached_count = len(results)
+        fetch_count = len(to_fetch)
+        if fetch_count == 0:
+            if cached_count > 0:
+                self._emit(f"All {cached_count} unique recipe(s) loaded from cache.")
+            return results
+
+        self._emit(
+            f"Resolving {len(unique_meals)} unique recipe(s): {cached_count} cached, "
+            f"{fetch_count} to search & translate "
+            f"(max concurrency: {self.settings.max_concurrency})."
+        )
+        semaphore = asyncio.Semaphore(self.settings.max_concurrency)
+        completed = 0
+
+        async def _worker(index: int, item: PlannedMeal) -> tuple[str, RecipeResult]:
+            nonlocal completed
+            async with semaphore:
+                recipe = await self._run_recipe_pipeline(
+                    item,
+                    servings,
+                    progress_prefix=f"[{index}/{fetch_count}] ",
+                )
+                completed += 1
+                summary = self._format_recipe_status_summary(recipe)
+                self._emit(
+                    f"Completed {completed}/{fetch_count} recipes: "
+                    f"{recipe.english_title} ({summary})."
+                )
+                return item.recipe_key, recipe
+
+        fetched = await asyncio.gather(
+            *(_worker(idx, item) for idx, item in enumerate(to_fetch, start=1))
+        )
+        for key, recipe in fetched:
+            results[key] = recipe
+            memory.recipe_cache[key] = recipe
+
+        return results
+
+    async def _verify_meals(
+        self,
+        meals: list[ResolvedMeal],
+        raw_md: str,
+        prefs: ParsedPreferences,
+    ) -> list[VerificationIssue]:
+        """Run deterministic checks plus semantic LLM verification when nuanced rules exist."""
+        self._emit(
+            f"Verifying {len(meals)} meal(s) (deterministic restriction, macro, "
+            "country & metric checks)..."
+        )
+        issues = verify_deterministic(meals, prefs)
+
+        needs_semantic = bool(
+            prefs.dietary_restrictions
+            or prefs.allergies
+            or prefs.slot_rules
+            or prefs.additional_notes
+        )
+        if not needs_semantic:
+            hard_count = sum(1 for i in issues if i.severity == "hard")
+            soft_count = len(issues) - hard_count
+            self._emit(
+                f"Verification complete: {hard_count} hard issue(s), {soft_count} soft warning(s)."
+            )
+            return issues
+
+        det_hard = sum(1 for i in issues if i.severity == "hard")
+        det_soft = len(issues) - det_hard
+        self._emit(
+            f"Deterministic checks found {det_hard} hard / {det_soft} soft issue(s). "
+            f"Running SemanticVerifierAgent ({self.settings.gemini_planner_model})..."
+        )
+        verifier_agent = build_semantic_verifier_agent(self.settings.gemini_planner_model)
+        compact_meals = [
+            {
+                "day": rm.planned.day,
+                "slot": rm.planned.slot,
+                "recipe_key": rm.planned.recipe_key,
+                "english_name": rm.planned.english_name,
+                "origin_country": rm.effective_metadata.origin_country,
+                "macros": rm.effective_metadata.macros.model_dump(mode="json"),
+                "ingredients": (
+                    [ing.raw_english_text for ing in rm.recipe.ingredients]
+                    if rm.recipe is not None
+                    else []
+                ),
+                "quick_description": rm.planned.quick_description,
+            }
+            for rm in meals
+        ]
+        prompt = json.dumps(
+            {
+                "raw_preferences_md": raw_md,
+                "parsed_preferences": prefs.model_dump(mode="json"),
+                "meals": compact_meals,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        report = await self.agent_runner.run_structured(
+            verifier_agent,
+            prompt,
+            VerificationReport,
+        )
+        combined = [*issues, *report.issues]
+        hard_count = sum(1 for i in combined if i.severity == "hard")
+        soft_count = len(combined) - hard_count
+        self._emit(
+            f"Verification complete: {hard_count} hard issue(s), {soft_count} soft warning(s)."
+        )
+        return combined
+
+    def _attach_issues(
+        self,
+        meals: list[ResolvedMeal],
+        issues: list[VerificationIssue],
+    ) -> list[ResolvedMeal]:
+        by_slot: dict[tuple[DayOfWeek, MealSlot], list[VerificationIssue]] = {}
+        for issue in issues:
+            by_slot.setdefault((issue.day, issue.slot), []).append(issue)
+        return [
+            rm.model_copy(update={"issues": by_slot.get((rm.planned.day, rm.planned.slot), [])})
+            for rm in meals
+        ]
+
+    async def _request_swap(
+        self,
+        current: PlannedMeal,
+        reason: str,
+        raw_md: str,
+        prefs: ParsedPreferences,
+        existing_keys: list[str],
+    ) -> PlannedMeal:
+        swap_agent = build_swap_agent(self.settings.gemini_planner_model)
+        prompt = json.dumps(
+            {
+                "target_day": current.day,
+                "target_slot": current.slot,
+                "rejected_meal": current.model_dump(mode="json"),
+                "reason": reason,
+                "existing_recipe_keys": existing_keys,
+                "raw_preferences_md": raw_md,
+                "parsed_preferences": prefs.model_dump(mode="json"),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        replacement = await self.agent_runner.run_structured(
+            swap_agent,
+            prompt,
+            PlannedMeal,
+        )
+        return replacement.model_copy(update={"day": current.day, "slot": current.slot})
+
+    async def plan_week(
+        self,
+        *,
+        week_start: str | None = None,
+        user_notes: str | None = None,
+        refresh_cache: bool = False,
+    ) -> WeeklyPlanResult:
+        """Generate, fetch, verify, auto-swap hard violations, and save a 21-meal weekly plan."""
+        target_week = week_start or _default_week_start()
+        self._emit(f"Starting weekly menu plan for week of {target_week}...")
+        raw_md, digest = self.store.load_preferences_md()
+        memory = self.store.load_memory()
+
+        parsed_prefs, _ = await self._ensure_parsed_preferences(raw_md, digest, memory)
+        recent_dish_keys = [
+            key for entry in memory.history[-4:] for key in entry.dish_keys
+        ]
+
+        self._emit(
+            f"Drafting 21-meal weekly plan with MenuPlannerAgent "
+            f"({self.settings.gemini_planner_model})..."
+        )
+        planner_agent = build_planner_agent(self.settings.gemini_planner_model)
+        plan_prompt = json.dumps(
+            {
+                "week_start": target_week,
+                "raw_preferences_md": raw_md,
+                "parsed_preferences": parsed_prefs.model_dump(mode="json"),
+                "recent_history_dish_keys": sorted(set(recent_dish_keys)),
+                "extra_user_notes": user_notes or "",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        draft = await self.agent_runner.run_structured(
+            planner_agent,
+            plan_prompt,
+            WeeklyPlanDraft,
+        )
+        unique_search_keys = {m.recipe_key for m in draft.meals if m.requires_recipe_search}
+        simple_slots = sum(1 for m in draft.meals if not m.requires_recipe_search)
+        self._emit(
+            f"Drafted {len(draft.meals)} meals ({len(unique_search_keys)} unique recipe(s) "
+            f"to resolve, {simple_slots} simple/no-search slot(s))."
+        )
+
+        recipe_map = await self._fetch_unique_recipes(
+            draft.meals,
+            memory,
+            parsed_prefs.servings,
+            refresh_cache=refresh_cache,
+        )
+        resolved: list[ResolvedMeal] = [
+            ResolvedMeal(
+                planned=meal,
+                recipe=recipe_map.get(meal.recipe_key) if meal.requires_recipe_search else None,
+            )
+            for meal in draft.meals
+        ]
+
+        swap_events: list[str] = []
+        issues = await self._verify_meals(resolved, raw_md, parsed_prefs)
+
+        for attempt in range(self.settings.max_swap_retries):
+            hard_by_slot: dict[tuple[DayOfWeek, MealSlot], list[VerificationIssue]] = {}
+            for issue in issues:
+                if issue.severity == "hard":
+                    hard_by_slot.setdefault((issue.day, issue.slot), []).append(issue)
+            if not hard_by_slot:
+                break
+
+            self._emit(
+                f"Auto-swap attempt {attempt + 1}/{self.settings.max_swap_retries}: "
+                f"replacing {len(hard_by_slot)} slot(s) with hard violations..."
+            )
+            new_resolved: list[ResolvedMeal] = []
+            existing_keys = [rm.planned.recipe_key for rm in resolved]
+            for rm in resolved:
+                slot_issues = hard_by_slot.get((rm.planned.day, rm.planned.slot))
+                if not slot_issues:
+                    new_resolved.append(rm)
+                    continue
+                reason = "; ".join(i.detail for i in slot_issues)
+                self._emit(
+                    f"Swapping {rm.planned.day} {rm.planned.slot} "
+                    f"({rm.planned.english_name}): {reason}"
+                )
+                replacement = await self._request_swap(
+                    rm.planned,
+                    reason,
+                    raw_md,
+                    parsed_prefs,
+                    existing_keys,
+                )
+                self._emit(
+                    f"Replacement chosen for {rm.planned.day} {rm.planned.slot}: "
+                    f"{replacement.english_name} ({replacement.metadata.origin_country})."
+                )
+                swap_events.append(
+                    f"[attempt {attempt + 1}] {rm.planned.day} {rm.planned.slot}: "
+                    f"{rm.planned.english_name} -> {replacement.english_name} ({reason})"
+                )
+                existing_keys.append(replacement.recipe_key)
+
+                rep_recipe: RecipeResult | None = None
+                if replacement.requires_recipe_search:
+                    rep_map = await self._fetch_unique_recipes(
+                        [replacement],
+                        memory,
+                        parsed_prefs.servings,
+                        refresh_cache=refresh_cache,
+                    )
+                    rep_recipe = rep_map.get(replacement.recipe_key)
+                new_resolved.append(ResolvedMeal(planned=replacement, recipe=rep_recipe))
+
+            resolved = new_resolved
+            issues = await self._verify_meals(resolved, raw_md, parsed_prefs)
+
+        resolved = self._attach_issues(resolved, issues)
+        created_at = datetime.now(UTC)
+
+        memory.preferences_sha256 = digest
+        memory.parsed_preferences = parsed_prefs
+        memory.history.append(
+            MenuHistoryEntry(
+                week_start=draft.week_start,
+                created_at=created_at,
+                dish_keys=list(dict.fromkeys(rm.planned.recipe_key for rm in resolved)),
+                meals=[rm.planned for rm in resolved],
+            )
+        )
+        self._emit(f"Saving weekly plan and recipe cache to {self.settings.memory_path}...")
+        self.store.save_memory(memory)
+        self._emit(f"Weekly menu plan for {draft.week_start} complete.")
+
+        return WeeklyPlanResult(
+            week_start=draft.week_start,
+            created_at=created_at,
+            rationale=draft.rationale,
+            preferences_sha256=digest,
+            meals=resolved,
+            issues=issues,
+            swap_events=swap_events,
+        )
+
+    async def swap_meal(
+        self,
+        day: DayOfWeek,
+        slot: MealSlot,
+        reason: str,
+    ) -> WeeklyPlanResult:
+        """Replace a single slot in the latest week's history, re-fetch, verify, and save."""
+        self._emit(f"Loading latest weekly plan to swap {day} {slot}...")
+        raw_md, digest = self.store.load_preferences_md()
+        memory = self.store.load_memory()
+        if not memory.history:
+            raise ValueError(
+                "No previous weekly plan found in memory.json. Run 'weekly-menu plan' first."
+            )
+
+        parsed_prefs, _ = await self._ensure_parsed_preferences(raw_md, digest, memory)
+        latest = memory.history[-1]
+        target_index = next(
+            (i for i, m in enumerate(latest.meals) if m.day == day and m.slot == slot),
+            None,
+        )
+        if target_index is None:
+            raise ValueError(f"Slot {day}:{slot} not found in latest weekly plan.")
+
+        current = latest.meals[target_index]
+        existing_keys = [m.recipe_key for m in latest.meals]
+        self._emit(
+            f"Swapping {day} {slot} ({current.english_name}) with SwapAgent "
+            f"({self.settings.gemini_planner_model})..."
+        )
+        replacement = await self._request_swap(current, reason, raw_md, parsed_prefs, existing_keys)
+        self._emit(
+            f"Replacement chosen for {day} {slot}: "
+            f"{replacement.english_name} ({replacement.metadata.origin_country})."
+        )
+
+        updated_meals = list(latest.meals)
+        updated_meals[target_index] = replacement
+
+        recipe_map = await self._fetch_unique_recipes(
+            updated_meals,
+            memory,
+            parsed_prefs.servings,
+        )
+        resolved = [
+            ResolvedMeal(
+                planned=meal,
+                recipe=recipe_map.get(meal.recipe_key) if meal.requires_recipe_search else None,
+            )
+            for meal in updated_meals
+        ]
+        issues = await self._verify_meals(resolved, raw_md, parsed_prefs)
+        resolved = self._attach_issues(resolved, issues)
+
+        created_at = datetime.now(UTC)
+        memory.preferences_sha256 = digest
+        memory.parsed_preferences = parsed_prefs
+        memory.history[-1] = MenuHistoryEntry(
+            week_start=latest.week_start,
+            created_at=created_at,
+            dish_keys=list(dict.fromkeys(rm.planned.recipe_key for rm in resolved)),
+            meals=[rm.planned for rm in resolved],
+        )
+        self._emit(f"Saving updated weekly plan to {self.settings.memory_path}...")
+        self.store.save_memory(memory)
+        self._emit(f"Swap complete for {day} {slot}.")
+
+        return WeeklyPlanResult(
+            week_start=latest.week_start,
+            created_at=created_at,
+            rationale=(
+                f"Swapped {day} {slot}: {current.english_name} -> "
+                f"{replacement.english_name} ({reason})"
+            ),
+            preferences_sha256=digest,
+            meals=resolved,
+            issues=issues,
+            swap_events=[
+                f"{day} {slot}: {current.english_name} -> {replacement.english_name} ({reason})"
+            ],
+        )
