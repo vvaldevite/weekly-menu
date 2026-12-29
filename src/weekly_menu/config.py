@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,6 +36,32 @@ class Settings(BaseSettings):
     max_swap_retries: int = Field(default=2, ge=0)
     default_low_carb_max_g: float = Field(default=25.0, ge=0.0)
     max_history_weeks: int = Field(default=12, ge=1)
+
+    # Structured logging defaults
+    weekly_menu_log_format: Literal["text", "json"] = Field(default="text")
+    weekly_menu_log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(default="INFO")
+    weekly_menu_log_file: Path | None = Field(default=None)
+
+    @field_validator("weekly_menu_log_format", mode="before")
+    @classmethod
+    def _normalize_log_format(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator("weekly_menu_log_level", mode="before")
+    @classmethod
+    def _normalize_log_level(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value.strip().upper()
+        return value
+
+    @field_validator("weekly_menu_log_file", mode="before")
+    @classmethod
+    def _empty_log_file_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @property
     def data_dir(self) -> Path:

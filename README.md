@@ -9,7 +9,7 @@ A CLI weekly meal planning agent built with **Google ADK (Agent Development Kit)
 - **Native-Language Recipe Pipeline:** Searches for authentic recipes in each dish's native language via Google Search grounding, then translates them to English while preserving original culinary terms and verified grounding URLs.
 - **International Metric Units Only:** Normalizes all quantities and temperatures to metric (`g`, `kg`, `ml`, `L`, `°C`, `cm`) and flags un-converted imperial units.
 - **Two-Stage Macro & Compliance Verification:** Combines zero-cost deterministic checks (allergens, restrictions, excluded countries, slot macro caps, metric units) with a semantic LLM audit for hidden ingredients/carbs, automatically swapping slots with hard violations (up to `MAX_SWAP_RETRIES`).
-- **Live Progress Feedback:** Streams timestamped intermediate status updates (and a TTY spinner) to `stderr` while keeping `stdout` strictly valid Markdown or JSON for piping/redirection.
+- **Live Progress & Structured JSON Logging:** Streams timestamped intermediate status updates (and a TTY spinner) to `stderr` by default, with optional structured JSON Lines (`--log-format json` on `stderr` and/or `--log-file <path>` `.jsonl`) carrying `run_id` correlation, agent models, latencies (`duration_ms`), cache hits, grounding URL counts, verification issue counts, and swaps—while keeping `stdout` strictly valid Markdown or JSON.
 - **Local Caching & Atomic Persistence:** Caches parsed preferences, recipes, and the last 12 weeks of history in `data/memory.json` using atomic writes behind a pluggable `StateStore` protocol.
 
 ## Architecture
@@ -80,6 +80,9 @@ gcloud auth application-default set-quota-project <your-gcp-project-id>
    | `MAX_SWAP_RETRIES` | `2` | Max automatic swap rounds for hard verification violations |
    | `DEFAULT_LOW_CARB_MAX_G` | `25` | Default per-serving carb cap (g) when a low-carb rule omits a number |
    | `MAX_HISTORY_WEEKS` | `12` | Rolling history retention window in `memory.json` |
+   | `WEEKLY_MENU_LOG_FORMAT` | `text` | Stderr logging mode: `text` (Rich progress) or `json` (JSON Lines) |
+   | `WEEKLY_MENU_LOG_LEVEL` | `INFO` | Structured log level: `DEBUG`, `INFO`, `WARNING`, or `ERROR` (`DEBUG` includes prompts/responses) |
+   | `WEEKLY_MENU_LOG_FILE` | *(unset)* | Optional path to append structured JSON Lines (`.jsonl`) logs |
 
 3. **Initialize your preferences file:**
    ```bash
@@ -145,6 +148,24 @@ uv run --env-file .env weekly-menu swap \
 
 Options for `swap`: `--day` (required), `--slot` (required), `--reason` (required), `--format md|json`, `-q/--quiet`.
 
+### Structured JSON Logging
+
+All commands accept `--log-format text|json`, `--log-level DEBUG|INFO|WARNING|ERROR`, and `--log-file <path>` (either before or after the subcommand, overriding `.env`):
+
+```bash
+# Keep Rich progress on stderr AND write structured JSON Lines to a file
+uv run --env-file .env weekly-menu plan --format both --output-dir ./out \
+  --log-file ./data/weekly-menu.jsonl
+
+# Stream pure JSON Lines to stderr (suppresses Rich progress on stderr; stdout stays clean)
+uv run --env-file .env weekly-menu plan --format json --log-format json > out/menu.json
+
+# Include full prompts and raw LLM responses at DEBUG level
+uv run --env-file .env weekly-menu plan --log-file ./data/debug.jsonl --log-level DEBUG
+```
+
+Every JSON log line includes `timestamp` (UTC ISO-8601), `severity`, `logger`, `event`, `message`, `run_id`, `command`, and event-specific telemetry such as `agent_name`, `model`, `duration_ms`, `grounding_url_count`, `hard_issues`, `soft_issues`, and structured `error` details on failure.
+
 ## Project Structure
 
 ```text
@@ -157,6 +178,7 @@ Options for `swap`: `--day` (required), `--slot` (required), `--reason` (require
 ├── src/weekly_menu/
 │   ├── cli.py                   # Typer CLI & stderr progress reporter
 │   ├── config.py                # Pydantic Settings
+│   ├── logging_utils.py         # Structured JSON Lines formatter & run_id context
 │   ├── schemas.py               # Shared strict Pydantic models
 │   ├── orchestrator.py          # ADK Runner wrapper, fan-out, caching & swap loop
 │   ├── formatter.py             # Markdown and JSON renderers

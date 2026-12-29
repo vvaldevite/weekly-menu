@@ -177,3 +177,139 @@ def test_cli_progress_reporter_escapes_rich_markup() -> None:
 
     rendered = recording_console.export_text()
     assert "[1/2] Searching recipe (it): Pasta [al] limone..." in rendered
+
+
+def test_cli_plan_log_format_json_emits_pure_jsonl_on_stderr(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        weekly_menu_data_dir=data_dir,
+        google_cloud_project="demo-project",
+    )
+    store = LocalFileStateStore(data_dir)
+    store.save_preferences_md("# Prefs\n- Servings: 2\n")
+
+    def _fake_build_orchestrator(
+        *,
+        require_vertex_ai: bool = True,
+        on_progress: ProgressCallback | None = None,
+    ) -> WeeklyMenuOrchestrator:
+        return WeeklyMenuOrchestrator(
+            settings=settings,
+            store=store,
+            agent_runner=_StubRunner(),
+            on_progress=on_progress,
+        )
+
+    monkeypatch.setattr(cli, "_build_orchestrator", _fake_build_orchestrator)
+
+    result = runner.invoke(
+        cli.app,
+        ["plan", "--week", "2026-12-28", "--format", "json", "--log-format", "json"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["week_start"] == "2026-12-28"
+
+    # Every single non-empty line on stderr must be valid JSON (no Rich progress text mixed in).
+    stderr_lines = [line for line in result.stderr.splitlines() if line.strip()]
+    assert len(stderr_lines) >= 5
+    records = [json.loads(line) for line in stderr_lines]
+    run_ids = {rec["run_id"] for rec in records}
+    assert len(run_ids) == 1
+    events = [rec["event"] for rec in records]
+    assert events[0] == "cli.command.start"
+    assert "plan.complete" in events
+    assert events[-1] == "cli.command.complete"
+
+
+def test_cli_plan_log_file_keeps_rich_progress_and_writes_jsonl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "data"
+    log_file = tmp_path / "logs" / "run.jsonl"
+    settings = Settings(
+        weekly_menu_data_dir=data_dir,
+        google_cloud_project="demo-project",
+    )
+    store = LocalFileStateStore(data_dir)
+    store.save_preferences_md("# Prefs\n- Servings: 2\n")
+
+    def _fake_build_orchestrator(
+        *,
+        require_vertex_ai: bool = True,
+        on_progress: ProgressCallback | None = None,
+    ) -> WeeklyMenuOrchestrator:
+        return WeeklyMenuOrchestrator(
+            settings=settings,
+            store=store,
+            agent_runner=_StubRunner(),
+            on_progress=on_progress,
+        )
+
+    monkeypatch.setattr(cli, "_build_orchestrator", _fake_build_orchestrator)
+
+    # Test root-level flags before subcommand as well.
+    result = runner.invoke(
+        cli.app,
+        [
+            "--log-file",
+            str(log_file),
+            "--log-level",
+            "DEBUG",
+            "plan",
+            "--week",
+            "2026-12-28",
+            "--format",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["week_start"] == "2026-12-28"
+    # Rich progress is still visible on stderr in default text mode.
+    assert "Drafting 21-meal weekly plan" in result.stderr
+
+    # Log file contains structured JSONL including DEBUG prompts.
+    file_records = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    file_events = [rec["event"] for rec in file_records]
+    assert "cli.command.start" in file_events
+    assert "agent.call.prompt" in file_events
+    assert "cli.command.complete" in file_events
+
+
+def test_cli_error_in_json_log_mode_keeps_stderr_valid_jsonl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_dir = tmp_path / "empty_data"
+    settings = Settings(
+        weekly_menu_data_dir=data_dir,
+        google_cloud_project="demo-project",
+    )
+    store = LocalFileStateStore(data_dir)
+
+    def _fake_build_orchestrator(
+        *,
+        require_vertex_ai: bool = True,
+        on_progress: ProgressCallback | None = None,
+    ) -> WeeklyMenuOrchestrator:
+        return WeeklyMenuOrchestrator(
+            settings=settings,
+            store=store,
+            agent_runner=_StubRunner(),
+            on_progress=on_progress,
+        )
+
+    monkeypatch.setattr(cli, "_build_orchestrator", _fake_build_orchestrator)
+
+    result = runner.invoke(cli.app, ["plan", "--log-format", "json"])
+    assert result.exit_code == 1
+    records = [json.loads(line) for line in result.stderr.splitlines() if line.strip()]
+    error_records = [rec for rec in records if rec["event"] == "cli.command.error"]
+    assert len(error_records) == 1
+    assert error_records[0]["error_type"] == "PreferencesNotFoundError"
+

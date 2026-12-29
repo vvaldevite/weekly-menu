@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+import time
 import uuid
+from collections import Counter
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Protocol, TypeVar
+from typing import Any, Protocol, TypeVar
 
 from google.adk.agents import LlmAgent
 from google.adk.runners import Runner
@@ -29,6 +32,7 @@ from weekly_menu.agents import (
     verify_deterministic,
 )
 from weekly_menu.config import Settings
+from weekly_menu.logging_utils import log_event
 from weekly_menu.schemas import (
     DayOfWeek,
     DishMetadata,
@@ -49,6 +53,11 @@ from weekly_menu.storage import StateStore
 
 T = TypeVar("T", bound=BaseModel)
 ProgressCallback = Callable[[str], None]
+logger = logging.getLogger(__name__)
+
+
+def _elapsed_ms(started: float) -> float:
+    return round((time.monotonic() - started) * 1000, 1)
 
 APP_NAME = "weekly_menu"
 USER_ID = "local_user"
@@ -119,6 +128,14 @@ class AdkAgentRunner:
     async def run_text(self, agent: LlmAgent, prompt: str) -> tuple[str, list[str]]:
         session_service = InMemorySessionService()
         session_id = f"{agent.name}-{uuid.uuid4().hex}"
+        log_event(
+            logger,
+            logging.DEBUG,
+            "adk.session.start",
+            f"Created ephemeral ADK session {session_id}",
+            agent_name=agent.name,
+            session_id=session_id,
+        )
         await session_service.create_session(
             app_name=self.app_name,
             user_id=self.user_id,
@@ -152,6 +169,15 @@ class AdkAgentRunner:
                     if part_text:
                         text_chunks.append(part_text)
 
+        log_event(
+            logger,
+            logging.DEBUG,
+            "adk.session.complete",
+            f"Closed ephemeral ADK session {session_id}",
+            agent_name=agent.name,
+            session_id=session_id,
+            grounding_url_count=len(grounding_urls),
+        )
         return "\n".join(text_chunks).strip(), grounding_urls
 
     async def run_structured(
@@ -188,6 +214,148 @@ class WeeklyMenuOrchestrator:
     def _emit(self, message: str) -> None:
         if self._on_progress is not None:
             self._on_progress(message)
+
+    async def _call_text_agent(
+        self,
+        agent: LlmAgent,
+        prompt: str,
+        **log_fields: Any,
+    ) -> tuple[str, list[str]]:
+        model_name = str(getattr(agent, "model", ""))
+        started = time.monotonic()
+        log_event(
+            logger,
+            logging.INFO,
+            "agent.call.start",
+            f"Starting {agent.name}",
+            agent_name=agent.name,
+            model=model_name,
+            mode="text",
+            prompt_chars=len(prompt),
+            **log_fields,
+        )
+        log_event(
+            logger,
+            logging.DEBUG,
+            "agent.call.prompt",
+            f"Prompt for {agent.name}",
+            agent_name=agent.name,
+            prompt=prompt,
+            **log_fields,
+        )
+        try:
+            raw_text, urls = await self.agent_runner.run_text(agent, prompt)
+        except Exception:
+            log_event(
+                logger,
+                logging.ERROR,
+                "agent.call.error",
+                f"Agent {agent.name} failed",
+                exc_info=True,
+                agent_name=agent.name,
+                model=model_name,
+                mode="text",
+                duration_ms=_elapsed_ms(started),
+                **log_fields,
+            )
+            raise
+        log_event(
+            logger,
+            logging.INFO,
+            "agent.call.complete",
+            f"Completed {agent.name}",
+            agent_name=agent.name,
+            model=model_name,
+            mode="text",
+            duration_ms=_elapsed_ms(started),
+            response_chars=len(raw_text),
+            grounding_url_count=len(urls),
+            **log_fields,
+        )
+        log_event(
+            logger,
+            logging.DEBUG,
+            "agent.call.response",
+            f"Response from {agent.name}",
+            agent_name=agent.name,
+            response_text=raw_text,
+            grounding_urls=urls,
+            **log_fields,
+        )
+        return raw_text, urls
+
+    async def _call_structured_agent(
+        self,
+        agent: LlmAgent,
+        prompt: str,
+        schema: type[T],
+        **log_fields: Any,
+    ) -> T:
+        model_name = str(getattr(agent, "model", ""))
+        started = time.monotonic()
+        log_event(
+            logger,
+            logging.INFO,
+            "agent.call.start",
+            f"Starting {agent.name}",
+            agent_name=agent.name,
+            model=model_name,
+            mode="structured",
+            schema=schema.__name__,
+            prompt_chars=len(prompt),
+            **log_fields,
+        )
+        log_event(
+            logger,
+            logging.DEBUG,
+            "agent.call.prompt",
+            f"Prompt for {agent.name}",
+            agent_name=agent.name,
+            schema=schema.__name__,
+            prompt=prompt,
+            **log_fields,
+        )
+        try:
+            result = await self.agent_runner.run_structured(agent, prompt, schema)
+        except Exception:
+            log_event(
+                logger,
+                logging.ERROR,
+                "agent.call.error",
+                f"Agent {agent.name} failed",
+                exc_info=True,
+                agent_name=agent.name,
+                model=model_name,
+                mode="structured",
+                schema=schema.__name__,
+                duration_ms=_elapsed_ms(started),
+                **log_fields,
+            )
+            raise
+        log_event(
+            logger,
+            logging.INFO,
+            "agent.call.complete",
+            f"Completed {agent.name}",
+            agent_name=agent.name,
+            model=model_name,
+            mode="structured",
+            schema=schema.__name__,
+            duration_ms=_elapsed_ms(started),
+            **log_fields,
+        )
+        if logger.isEnabledFor(logging.DEBUG):
+            log_event(
+                logger,
+                logging.DEBUG,
+                "agent.call.response",
+                f"Structured response from {agent.name}",
+                agent_name=agent.name,
+                schema=schema.__name__,
+                response=result.model_dump(mode="json"),
+                **log_fields,
+            )
+        return result
 
     @staticmethod
     def _format_recipe_status_summary(recipe: RecipeResult) -> str:
@@ -231,8 +399,16 @@ class WeeklyMenuOrchestrator:
             self._emit(
                 f"Preferences unchanged (sha256 {digest[:8]}); using cached parsed rules."
             )
+            log_event(
+                logger,
+                logging.INFO,
+                "preferences.cache_hit",
+                "Loaded parsed preferences from cache",
+                preferences_sha256=digest,
+            )
             return memory.parsed_preferences, True
 
+        started = time.monotonic()
         self._emit(
             f"Parsing preferences.md (sha256 {digest[:8]}) with "
             f"PreferencesParserAgent ({self.settings.gemini_planner_model})..."
@@ -242,14 +418,27 @@ class WeeklyMenuOrchestrator:
             default_low_carb_max_g=self.settings.default_low_carb_max_g,
         )
         prompt = f"Parse the following preferences.md document:\n\n{raw_md}"
-        parsed = await self.agent_runner.run_structured(
+        parsed = await self._call_structured_agent(
             parser_agent,
             prompt,
             ParsedPreferences,
+            preferences_sha256=digest,
         )
         self._emit(
             f"Parsed preferences: {len(parsed.dietary_restrictions)} restriction(s), "
             f"{len(parsed.allergies)} allergy(ies), {len(parsed.slot_rules)} slot rule(s)."
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "preferences.parsed",
+            "Parsed preferences.md into structured rules",
+            preferences_sha256=digest,
+            servings=parsed.servings,
+            dietary_restrictions_count=len(parsed.dietary_restrictions),
+            allergies_count=len(parsed.allergies),
+            slot_rules_count=len(parsed.slot_rules),
+            duration_ms=_elapsed_ms(started),
         )
         return parsed, False
 
@@ -273,6 +462,7 @@ class WeeklyMenuOrchestrator:
         progress_prefix: str = "",
     ) -> RecipeResult:
         """Isolated native-language search -> structured English metric extraction."""
+        started = time.monotonic()
         lang = planned.metadata.origin_language.lower()
         keyword = NATIVE_RECIPE_KEYWORDS.get(lang, "recipe")
         dish_label = (
@@ -281,6 +471,18 @@ class WeeklyMenuOrchestrator:
             else planned.english_name
         )
 
+        log_event(
+            logger,
+            logging.INFO,
+            "recipe.pipeline.start",
+            f"Starting recipe pipeline for {planned.recipe_key}",
+            recipe_key=planned.recipe_key,
+            english_name=planned.english_name,
+            native_name=planned.native_name,
+            origin_country=planned.metadata.origin_country,
+            origin_language=lang,
+            servings=servings,
+        )
         self._emit(f"{progress_prefix}Searching recipe ({lang}): {dish_label}...")
         search_agent = build_recipe_search_agent(self.settings.gemini_search_model)
         search_prompt = (
@@ -293,7 +495,12 @@ class WeeklyMenuOrchestrator:
             f"- Suggested native recipe keyword: {keyword}\n"
             f"- Target servings: {servings}\n"
         )
-        raw_findings, verified_urls = await self.agent_runner.run_text(search_agent, search_prompt)
+        raw_findings, verified_urls = await self._call_text_agent(
+            search_agent,
+            search_prompt,
+            recipe_key=planned.recipe_key,
+            origin_language=lang,
+        )
 
         self._emit(
             f"{progress_prefix}Translating to English & metric: {planned.english_name} "
@@ -311,14 +518,16 @@ class WeeklyMenuOrchestrator:
             ensure_ascii=False,
             indent=2,
         )
-        recipe = await self.agent_runner.run_structured(
+        recipe = await self._call_structured_agent(
             translate_agent,
             translate_prompt,
             RecipeResult,
+            recipe_key=planned.recipe_key,
+            origin_language=lang,
         )
         recipe = sanitize_source_url(recipe, verified_urls)
         fallback = recipe.fallback_to_english or ("ENGLISH_FALLBACK_USED" in raw_findings)
-        return recipe.model_copy(
+        final_recipe = recipe.model_copy(
             update={
                 "recipe_key": planned.recipe_key,
                 "fallback_to_english": fallback,
@@ -326,6 +535,26 @@ class WeeklyMenuOrchestrator:
                 "fetched_at": datetime.now(UTC),
             }
         )
+        macros = final_recipe.metadata.macros
+        log_event(
+            logger,
+            logging.INFO,
+            "recipe.pipeline.complete",
+            f"Completed recipe pipeline for {planned.recipe_key}",
+            recipe_key=planned.recipe_key,
+            english_title=final_recipe.english_title,
+            origin_country=final_recipe.metadata.origin_country,
+            origin_language=final_recipe.metadata.origin_language,
+            grounding_url_count=len(final_recipe.verified_source_urls),
+            has_source_url=final_recipe.source_url is not None,
+            fallback_to_english=final_recipe.fallback_to_english,
+            carbs_g=macros.carbs_g,
+            protein_g=macros.protein_g,
+            fat_g=macros.fat_g,
+            calories_kcal=macros.estimated_calories_kcal,
+            duration_ms=_elapsed_ms(started),
+        )
+        return final_recipe
 
     async def find_recipe(
         self,
@@ -343,6 +572,13 @@ class WeeklyMenuOrchestrator:
         recipe_key = slugify_recipe_key(origin_country, dish_name)
         if not refresh_cache and recipe_key in memory.recipe_cache:
             self._emit(f"Recipe '{recipe_key}' loaded from cache.")
+            log_event(
+                logger,
+                logging.INFO,
+                "recipe.cache_hit",
+                f"Loaded recipe '{recipe_key}' from local cache",
+                recipe_key=recipe_key,
+            )
             cached = memory.recipe_cache[recipe_key]
             return cached.model_copy(update={"cached": True})
 
@@ -372,6 +608,15 @@ class WeeklyMenuOrchestrator:
             memory.recipe_cache[recipe_key] = recipe
             self.store.save_memory(memory)
             self._emit(f"Saved '{recipe_key}' to {self.settings.memory_path}.")
+            log_event(
+                logger,
+                logging.INFO,
+                "memory.saved",
+                f"Saved recipe '{recipe_key}' to memory",
+                memory_path=str(self.settings.memory_path),
+                cached_recipes=len(memory.recipe_cache),
+                history_weeks=len(memory.history),
+            )
         return recipe
 
     async def _fetch_unique_recipes(
@@ -401,12 +646,30 @@ class WeeklyMenuOrchestrator:
         if fetch_count == 0:
             if cached_count > 0:
                 self._emit(f"All {cached_count} unique recipe(s) loaded from cache.")
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "recipes.batch.cache_hit_all",
+                    "All unique recipes loaded from cache",
+                    cached_count=cached_count,
+                )
             return results
 
+        batch_started = time.monotonic()
         self._emit(
             f"Resolving {len(unique_meals)} unique recipe(s): {cached_count} cached, "
             f"{fetch_count} to search & translate "
             f"(max concurrency: {self.settings.max_concurrency})."
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "recipes.batch.start",
+            "Starting bounded recipe fan-out",
+            unique_count=len(unique_meals),
+            cached_count=cached_count,
+            to_fetch_count=fetch_count,
+            max_concurrency=self.settings.max_concurrency,
         )
         semaphore = asyncio.Semaphore(self.settings.max_concurrency)
         completed = 0
@@ -434,6 +697,15 @@ class WeeklyMenuOrchestrator:
             results[key] = recipe
             memory.recipe_cache[key] = recipe
 
+        log_event(
+            logger,
+            logging.INFO,
+            "recipes.batch.complete",
+            "Completed bounded recipe fan-out",
+            fetched_count=len(fetched),
+            cached_count=cached_count,
+            duration_ms=_elapsed_ms(batch_started),
+        )
         return results
 
     async def _verify_meals(
@@ -443,11 +715,15 @@ class WeeklyMenuOrchestrator:
         prefs: ParsedPreferences,
     ) -> list[VerificationIssue]:
         """Run deterministic checks plus semantic LLM verification when nuanced rules exist."""
+        started = time.monotonic()
         self._emit(
             f"Verifying {len(meals)} meal(s) (deterministic restriction, macro, "
             "country & metric checks)..."
         )
+        det_started = time.monotonic()
         issues = verify_deterministic(meals, prefs)
+        det_hard = sum(1 for i in issues if i.severity == "hard")
+        det_soft = len(issues) - det_hard
 
         needs_semantic = bool(
             prefs.dietary_restrictions
@@ -455,16 +731,35 @@ class WeeklyMenuOrchestrator:
             or prefs.slot_rules
             or prefs.additional_notes
         )
+        log_event(
+            logger,
+            logging.INFO,
+            "verification.deterministic.complete",
+            "Completed deterministic meal checks",
+            meal_count=len(meals),
+            hard_issues=det_hard,
+            soft_issues=det_soft,
+            needs_semantic=needs_semantic,
+            duration_ms=_elapsed_ms(det_started),
+        )
         if not needs_semantic:
-            hard_count = sum(1 for i in issues if i.severity == "hard")
-            soft_count = len(issues) - hard_count
             self._emit(
-                f"Verification complete: {hard_count} hard issue(s), {soft_count} soft warning(s)."
+                f"Verification complete: {det_hard} hard issue(s), {det_soft} soft warning(s)."
+            )
+            log_event(
+                logger,
+                logging.INFO,
+                "verification.complete",
+                "Completed meal verification",
+                meal_count=len(meals),
+                hard_issues=det_hard,
+                soft_issues=det_soft,
+                semantic_ran=False,
+                categories=dict(Counter(i.category for i in issues)),
+                duration_ms=_elapsed_ms(started),
             )
             return issues
 
-        det_hard = sum(1 for i in issues if i.severity == "hard")
-        det_soft = len(issues) - det_hard
         self._emit(
             f"Deterministic checks found {det_hard} hard / {det_soft} soft issue(s). "
             f"Running SemanticVerifierAgent ({self.settings.gemini_planner_model})..."
@@ -496,16 +791,30 @@ class WeeklyMenuOrchestrator:
             ensure_ascii=False,
             indent=2,
         )
-        report = await self.agent_runner.run_structured(
+        report = await self._call_structured_agent(
             verifier_agent,
             prompt,
             VerificationReport,
+            meal_count=len(meals),
         )
         combined = [*issues, *report.issues]
         hard_count = sum(1 for i in combined if i.severity == "hard")
         soft_count = len(combined) - hard_count
         self._emit(
             f"Verification complete: {hard_count} hard issue(s), {soft_count} soft warning(s)."
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "verification.complete",
+            "Completed meal verification",
+            meal_count=len(meals),
+            hard_issues=hard_count,
+            soft_issues=soft_count,
+            semantic_ran=True,
+            semantic_issues_added=len(report.issues),
+            categories=dict(Counter(i.category for i in combined)),
+            duration_ms=_elapsed_ms(started),
         )
         return combined
 
@@ -544,10 +853,13 @@ class WeeklyMenuOrchestrator:
             ensure_ascii=False,
             indent=2,
         )
-        replacement = await self.agent_runner.run_structured(
+        replacement = await self._call_structured_agent(
             swap_agent,
             prompt,
             PlannedMeal,
+            day=current.day,
+            slot=current.slot,
+            rejected_recipe_key=current.recipe_key,
         )
         return replacement.model_copy(update={"day": current.day, "slot": current.slot})
 
@@ -559,8 +871,18 @@ class WeeklyMenuOrchestrator:
         refresh_cache: bool = False,
     ) -> WeeklyPlanResult:
         """Generate, fetch, verify, auto-swap hard violations, and save a 21-meal weekly plan."""
+        plan_started = time.monotonic()
         target_week = week_start or _default_week_start()
         self._emit(f"Starting weekly menu plan for week of {target_week}...")
+        log_event(
+            logger,
+            logging.INFO,
+            "plan.start",
+            f"Starting weekly menu plan for {target_week}",
+            week_start=target_week,
+            refresh_cache=refresh_cache,
+            has_user_notes=bool(user_notes),
+        )
         raw_md, digest = self.store.load_preferences_md()
         memory = self.store.load_memory()
 
@@ -569,6 +891,7 @@ class WeeklyMenuOrchestrator:
             key for entry in memory.history[-4:] for key in entry.dish_keys
         ]
 
+        draft_started = time.monotonic()
         self._emit(
             f"Drafting 21-meal weekly plan with MenuPlannerAgent "
             f"({self.settings.gemini_planner_model})..."
@@ -585,16 +908,28 @@ class WeeklyMenuOrchestrator:
             ensure_ascii=False,
             indent=2,
         )
-        draft = await self.agent_runner.run_structured(
+        draft = await self._call_structured_agent(
             planner_agent,
             plan_prompt,
             WeeklyPlanDraft,
+            week_start=target_week,
         )
         unique_search_keys = {m.recipe_key for m in draft.meals if m.requires_recipe_search}
         simple_slots = sum(1 for m in draft.meals if not m.requires_recipe_search)
         self._emit(
             f"Drafted {len(draft.meals)} meals ({len(unique_search_keys)} unique recipe(s) "
             f"to resolve, {simple_slots} simple/no-search slot(s))."
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "plan.drafted",
+            f"Drafted {len(draft.meals)} meals for {draft.week_start}",
+            week_start=draft.week_start,
+            meal_count=len(draft.meals),
+            unique_search_recipes=len(unique_search_keys),
+            simple_slots=simple_slots,
+            duration_ms=_elapsed_ms(draft_started),
         )
 
         recipe_map = await self._fetch_unique_recipes(
@@ -626,6 +961,15 @@ class WeeklyMenuOrchestrator:
                 f"Auto-swap attempt {attempt + 1}/{self.settings.max_swap_retries}: "
                 f"replacing {len(hard_by_slot)} slot(s) with hard violations..."
             )
+            log_event(
+                logger,
+                logging.INFO,
+                "plan.swap_round.start",
+                f"Starting auto-swap attempt {attempt + 1}",
+                attempt=attempt + 1,
+                max_retries=self.settings.max_swap_retries,
+                violating_slots=[f"{d}:{s}" for d, s in hard_by_slot],
+            )
             new_resolved: list[ResolvedMeal] = []
             existing_keys = [rm.planned.recipe_key for rm in resolved]
             for rm in resolved:
@@ -648,6 +992,21 @@ class WeeklyMenuOrchestrator:
                 self._emit(
                     f"Replacement chosen for {rm.planned.day} {rm.planned.slot}: "
                     f"{replacement.english_name} ({replacement.metadata.origin_country})."
+                )
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "plan.slot.swapped",
+                    f"Swapped {rm.planned.day} {rm.planned.slot}",
+                    attempt=attempt + 1,
+                    day=rm.planned.day,
+                    slot=rm.planned.slot,
+                    old_recipe_key=rm.planned.recipe_key,
+                    old_dish=rm.planned.english_name,
+                    new_recipe_key=replacement.recipe_key,
+                    new_dish=replacement.english_name,
+                    new_origin_country=replacement.metadata.origin_country,
+                    reason=reason,
                 )
                 swap_events.append(
                     f"[attempt {attempt + 1}] {rm.planned.day} {rm.planned.slot}: "
@@ -684,6 +1043,29 @@ class WeeklyMenuOrchestrator:
         )
         self._emit(f"Saving weekly plan and recipe cache to {self.settings.memory_path}...")
         self.store.save_memory(memory)
+        hard_remaining = sum(1 for i in issues if i.severity == "hard")
+        soft_remaining = len(issues) - hard_remaining
+        log_event(
+            logger,
+            logging.INFO,
+            "memory.saved",
+            "Saved weekly plan and recipe cache",
+            memory_path=str(self.settings.memory_path),
+            cached_recipes=len(memory.recipe_cache),
+            history_weeks=len(memory.history),
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "plan.complete",
+            f"Completed weekly menu plan for {draft.week_start}",
+            week_start=draft.week_start,
+            meal_count=len(resolved),
+            hard_issues=hard_remaining,
+            soft_issues=soft_remaining,
+            swap_count=len(swap_events),
+            duration_ms=_elapsed_ms(plan_started),
+        )
         self._emit(f"Weekly menu plan for {draft.week_start} complete.")
 
         return WeeklyPlanResult(
@@ -703,7 +1085,17 @@ class WeeklyMenuOrchestrator:
         reason: str,
     ) -> WeeklyPlanResult:
         """Replace a single slot in the latest week's history, re-fetch, verify, and save."""
+        swap_started = time.monotonic()
         self._emit(f"Loading latest weekly plan to swap {day} {slot}...")
+        log_event(
+            logger,
+            logging.INFO,
+            "swap.start",
+            f"Starting manual swap for {day} {slot}",
+            day=day,
+            slot=slot,
+            reason=reason,
+        )
         raw_md, digest = self.store.load_preferences_md()
         memory = self.store.load_memory()
         if not memory.history:
@@ -761,6 +1153,31 @@ class WeeklyMenuOrchestrator:
         )
         self._emit(f"Saving updated weekly plan to {self.settings.memory_path}...")
         self.store.save_memory(memory)
+        hard_remaining = sum(1 for i in issues if i.severity == "hard")
+        soft_remaining = len(issues) - hard_remaining
+        log_event(
+            logger,
+            logging.INFO,
+            "memory.saved",
+            "Saved updated weekly plan after swap",
+            memory_path=str(self.settings.memory_path),
+            cached_recipes=len(memory.recipe_cache),
+            history_weeks=len(memory.history),
+        )
+        log_event(
+            logger,
+            logging.INFO,
+            "swap.complete",
+            f"Completed manual swap for {day} {slot}",
+            week_start=latest.week_start,
+            day=day,
+            slot=slot,
+            old_recipe_key=current.recipe_key,
+            new_recipe_key=replacement.recipe_key,
+            hard_issues=hard_remaining,
+            soft_issues=soft_remaining,
+            duration_ms=_elapsed_ms(swap_started),
+        )
         self._emit(f"Swap complete for {day} {slot}.")
 
         return WeeklyPlanResult(

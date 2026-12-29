@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,6 +18,13 @@ from rich.status import Status
 
 from weekly_menu.config import get_settings
 from weekly_menu.formatter import render_json, render_markdown, render_single_recipe_markdown
+from weekly_menu.logging_utils import (
+    LogFormat,
+    configure_logging,
+    log_event,
+    log_run_context,
+    shutdown_logging,
+)
 from weekly_menu.orchestrator import ProgressCallback, WeeklyMenuOrchestrator
 from weekly_menu.schemas import DayOfWeek, MealSlot
 from weekly_menu.storage import LocalFileStateStore, PreferencesNotFoundError
@@ -32,6 +43,14 @@ app.add_typer(prefs_app, name="prefs")
 
 console = Console()
 err_console = Console(stderr=True)
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _RootLogOptions:
+    log_format: LogFormat | None = None
+    log_level: str | None = None
+    log_file: Path | None = None
 
 
 class _CliProgressReporter:
@@ -71,6 +90,129 @@ class _CliProgressReporter:
             self._status.update(f"[cyan]{safe_msg}[/cyan]")
 
 
+def _resolve_log_options(
+    ctx: typer.Context,
+    *,
+    log_format: LogFormat | None = None,
+    log_level: str | None = None,
+    log_file: Path | None = None,
+) -> tuple[LogFormat, str, Path | None]:
+    settings = get_settings()
+    root_opts = ctx.find_object(_RootLogOptions) or _RootLogOptions()
+    resolved_format: LogFormat = (
+        log_format
+        if log_format is not None
+        else (root_opts.log_format or settings.weekly_menu_log_format)
+    )
+    resolved_level = (
+        log_level
+        if log_level is not None
+        else (root_opts.log_level or settings.weekly_menu_log_level)
+    ).strip().upper()
+    if log_file is not None:
+        resolved_file: Path | None = log_file
+    elif root_opts.log_file is not None:
+        resolved_file = root_opts.log_file
+    else:
+        resolved_file = settings.weekly_menu_log_file
+    return resolved_format, resolved_level, resolved_file
+
+
+@contextmanager
+def _cli_logging_session(
+    ctx: typer.Context,
+    command: str,
+    *,
+    log_format: LogFormat | None = None,
+    log_level: str | None = None,
+    log_file: Path | None = None,
+    quiet: bool = False,
+    meta: dict[str, Any] | None = None,
+) -> Iterator[tuple[_CliProgressReporter, LogFormat]]:
+    resolved_format, resolved_level, resolved_file = _resolve_log_options(
+        ctx,
+        log_format=log_format,
+        log_level=log_level,
+        log_file=log_file,
+    )
+    configure_logging(
+        log_format=resolved_format,
+        log_level=resolved_level,
+        log_file=resolved_file,
+    )
+    started = time.monotonic()
+    # Suppress Rich stderr output when stderr is emitting structured JSON Lines.
+    progress = _CliProgressReporter(
+        err_console,
+        quiet=quiet or resolved_format == "json",
+    )
+    try:
+        with log_run_context(command):
+            log_event(
+                logger,
+                logging.INFO,
+                "cli.command.start",
+                f"Running weekly-menu {command}",
+                log_format=resolved_format,
+                log_level=resolved_level,
+                log_file=str(resolved_file) if resolved_file is not None else None,
+                **(meta or {}),
+            )
+            try:
+                yield progress, resolved_format
+            except typer.Exit as exc:
+                duration_ms = round((time.monotonic() - started) * 1000, 1)
+                if exc.exit_code == 0:
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        "cli.command.complete",
+                        f"Finished weekly-menu {command}",
+                        duration_ms=duration_ms,
+                    )
+                raise
+            except Exception:
+                duration_ms = round((time.monotonic() - started) * 1000, 1)
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "cli.command.error",
+                    f"Unhandled error in weekly-menu {command}",
+                    exc_info=True,
+                    duration_ms=duration_ms,
+                )
+                raise
+            else:
+                duration_ms = round((time.monotonic() - started) * 1000, 1)
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "cli.command.complete",
+                    f"Finished weekly-menu {command}",
+                    duration_ms=duration_ms,
+                )
+    finally:
+        shutdown_logging()
+
+
+def _handle_expected_error(
+    command: str,
+    exc: Exception,
+    resolved_format: LogFormat,
+) -> None:
+    log_event(
+        logger,
+        logging.ERROR,
+        "cli.command.error",
+        f"Command weekly-menu {command} failed: {exc}",
+        error_type=type(exc).__name__,
+        error_message=str(exc),
+    )
+    if resolved_format != "json":
+        err_console.print(f"[red]Error:[/red] {exc}")
+    raise typer.Exit(code=1) from exc
+
+
 def _build_orchestrator(
     *,
     require_vertex_ai: bool = True,
@@ -92,18 +234,21 @@ def _write_outputs(
     fmt: Literal["md", "json", "both"],
     md_text: str,
     json_text: str,
-) -> None:
+) -> list[str]:
+    written: list[str] = []
     if output_dir is not None:
         output_dir.mkdir(parents=True, exist_ok=True)
         if fmt in ("md", "both"):
             md_path = output_dir / f"{stem}.md"
             md_path.write_text(md_text, encoding="utf-8")
+            written.append(str(md_path))
             console.print(f"Wrote Markdown to {md_path}")
         if fmt in ("json", "both"):
             json_path = output_dir / f"{stem}.json"
             json_path.write_text(json_text, encoding="utf-8")
+            written.append(str(json_path))
             console.print(f"Wrote JSON to {json_path}")
-        return
+        return written
 
     if fmt == "md":
         typer.echo(md_text)
@@ -113,10 +258,40 @@ def _write_outputs(
         typer.echo(md_text)
         typer.echo("\n---\n")
         typer.echo(json_text)
+    return written
+
+
+@app.callback()
+def main(
+    ctx: typer.Context,
+    log_format: LogFormat | None = typer.Option(
+        None,
+        "--log-format",
+        help="Stderr log format: text (Rich progress) or json (JSONL). Overrides .env.",
+    ),
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] | None = typer.Option(
+        None,
+        "--log-level",
+        case_sensitive=False,
+        help="Structured log verbosity (DEBUG includes full prompts/responses).",
+    ),
+    log_file: Path | None = typer.Option(
+        None,
+        "--log-file",
+        help="Append structured JSON Lines logs to this file path.",
+    ),
+) -> None:
+    """Weekly menu planner CLI."""
+    ctx.obj = _RootLogOptions(
+        log_format=log_format,
+        log_level=log_level,
+        log_file=log_file,
+    )
 
 
 @app.command()
 def plan(
+    ctx: typer.Context,
     week: str | None = typer.Option(None, "--week", help="Week start date (YYYY-MM-DD)."),
     notes: str | None = typer.Option(None, "--notes", help="Extra notes for this week."),
     fmt: Literal["md", "json", "both"] = typer.Option(
@@ -140,34 +315,71 @@ def plan(
         "-q",
         help="Suppress intermediate progress status on stderr.",
     ),
+    log_format: LogFormat | None = typer.Option(
+        None,
+        "--log-format",
+        help="Stderr log format: text (Rich progress) or json (JSONL).",
+    ),
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] | None = typer.Option(
+        None,
+        "--log-level",
+        case_sensitive=False,
+        help="Structured log verbosity (DEBUG includes prompts/responses).",
+    ),
+    log_file: Path | None = typer.Option(
+        None,
+        "--log-file",
+        help="Append structured JSON Lines logs to this file path.",
+    ),
 ) -> None:
     """Generate a verified 21-meal weekly plan."""
-    try:
-        progress = _CliProgressReporter(err_console, quiet=quiet)
-        orchestrator = _build_orchestrator(require_vertex_ai=True, on_progress=progress)
-        with progress:
-            result = asyncio.run(
-                orchestrator.plan_week(
-                    week_start=week,
-                    user_notes=notes,
-                    refresh_cache=refresh_cache,
+    with _cli_logging_session(
+        ctx,
+        "plan",
+        log_format=log_format,
+        log_level=log_level,
+        log_file=log_file,
+        quiet=quiet,
+        meta={
+            "week": week,
+            "output_format": fmt,
+            "output_dir": str(output_dir) if output_dir is not None else None,
+            "refresh_cache": refresh_cache,
+        },
+    ) as (progress, resolved_format):
+        try:
+            orchestrator = _build_orchestrator(require_vertex_ai=True, on_progress=progress)
+            with progress:
+                result = asyncio.run(
+                    orchestrator.plan_week(
+                        week_start=week,
+                        user_notes=notes,
+                        refresh_cache=refresh_cache,
+                    )
                 )
-            )
-    except (PreferencesNotFoundError, ValueError, FileNotFoundError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
+        except (PreferencesNotFoundError, ValueError, FileNotFoundError) as exc:
+            _handle_expected_error("plan", exc, resolved_format)
 
-    _write_outputs(
-        output_dir,
-        f"weekly-menu-{result.week_start}",
-        fmt,
-        render_markdown(result),
-        render_json(result),
-    )
+        written = _write_outputs(
+            output_dir,
+            f"weekly-menu-{result.week_start}",
+            fmt,
+            render_markdown(result),
+            render_json(result),
+        )
+        if written:
+            log_event(
+                logger,
+                logging.INFO,
+                "cli.output.written",
+                "Wrote weekly plan output files",
+                files=written,
+            )
 
 
 @app.command()
 def find(
+    ctx: typer.Context,
     dish: str = typer.Argument(..., help="Dish name to search and translate."),
     country: str = typer.Option(..., "--country", help="Origin country (e.g., Italy)."),
     lang: str = typer.Option(..., "--lang", help="Origin ISO 639-1 language code (e.g., it)."),
@@ -189,34 +401,64 @@ def find(
         "-q",
         help="Suppress intermediate progress status on stderr.",
     ),
+    log_format: LogFormat | None = typer.Option(
+        None,
+        "--log-format",
+        help="Stderr log format: text (Rich progress) or json (JSONL).",
+    ),
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] | None = typer.Option(
+        None,
+        "--log-level",
+        case_sensitive=False,
+        help="Structured log verbosity (DEBUG includes prompts/responses).",
+    ),
+    log_file: Path | None = typer.Option(
+        None,
+        "--log-file",
+        help="Append structured JSON Lines logs to this file path.",
+    ),
 ) -> None:
     """Search a single native-language recipe, translate to English, and convert to metric."""
-    try:
-        progress = _CliProgressReporter(err_console, quiet=quiet)
-        orchestrator = _build_orchestrator(require_vertex_ai=True, on_progress=progress)
-        with progress:
-            recipe = asyncio.run(
-                orchestrator.find_recipe(
-                    dish_name=dish,
-                    origin_country=country,
-                    origin_language=lang,
-                    cuisine=cuisine,
-                    native_name=native_name,
-                    refresh_cache=refresh_cache,
+    with _cli_logging_session(
+        ctx,
+        "find",
+        log_format=log_format,
+        log_level=log_level,
+        log_file=log_file,
+        quiet=quiet,
+        meta={
+            "dish": dish,
+            "country": country,
+            "lang": lang,
+            "output_format": fmt,
+            "refresh_cache": refresh_cache,
+        },
+    ) as (progress, resolved_format):
+        try:
+            orchestrator = _build_orchestrator(require_vertex_ai=True, on_progress=progress)
+            with progress:
+                recipe = asyncio.run(
+                    orchestrator.find_recipe(
+                        dish_name=dish,
+                        origin_country=country,
+                        origin_language=lang,
+                        cuisine=cuisine,
+                        native_name=native_name,
+                        refresh_cache=refresh_cache,
+                    )
                 )
-            )
-    except (PreferencesNotFoundError, ValueError, FileNotFoundError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
+        except (PreferencesNotFoundError, ValueError, FileNotFoundError) as exc:
+            _handle_expected_error("find", exc, resolved_format)
 
-    if fmt == "json":
-        typer.echo(render_json(recipe))
-    else:
-        typer.echo(render_single_recipe_markdown(recipe))
+        if fmt == "json":
+            typer.echo(render_json(recipe))
+        else:
+            typer.echo(render_single_recipe_markdown(recipe))
 
 
 @app.command()
 def swap(
+    ctx: typer.Context,
     day: DayOfWeek = typer.Option(..., "--day", help="Day of week to swap."),
     slot: MealSlot = typer.Option(..., "--slot", help="Meal slot to swap."),
     reason: str = typer.Option(..., "--reason", help="Why this meal should be replaced."),
@@ -227,72 +469,168 @@ def swap(
         "-q",
         help="Suppress intermediate progress status on stderr.",
     ),
+    log_format: LogFormat | None = typer.Option(
+        None,
+        "--log-format",
+        help="Stderr log format: text (Rich progress) or json (JSONL).",
+    ),
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] | None = typer.Option(
+        None,
+        "--log-level",
+        case_sensitive=False,
+        help="Structured log verbosity (DEBUG includes prompts/responses).",
+    ),
+    log_file: Path | None = typer.Option(
+        None,
+        "--log-file",
+        help="Append structured JSON Lines logs to this file path.",
+    ),
 ) -> None:
     """Replace a single meal slot in the latest weekly plan."""
-    try:
-        progress = _CliProgressReporter(err_console, quiet=quiet)
-        orchestrator = _build_orchestrator(require_vertex_ai=True, on_progress=progress)
-        with progress:
-            result = asyncio.run(orchestrator.swap_meal(day=day, slot=slot, reason=reason))
-    except (PreferencesNotFoundError, ValueError, FileNotFoundError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
+    with _cli_logging_session(
+        ctx,
+        "swap",
+        log_format=log_format,
+        log_level=log_level,
+        log_file=log_file,
+        quiet=quiet,
+        meta={"day": day, "slot": slot, "output_format": fmt},
+    ) as (progress, resolved_format):
+        try:
+            orchestrator = _build_orchestrator(require_vertex_ai=True, on_progress=progress)
+            with progress:
+                result = asyncio.run(orchestrator.swap_meal(day=day, slot=slot, reason=reason))
+        except (PreferencesNotFoundError, ValueError, FileNotFoundError) as exc:
+            _handle_expected_error("swap", exc, resolved_format)
 
-    if fmt == "json":
-        typer.echo(render_json(result))
-    else:
-        typer.echo(render_markdown(result))
+        if fmt == "json":
+            typer.echo(render_json(result))
+        else:
+            typer.echo(render_markdown(result))
 
 
 @prefs_app.command("init")
 def prefs_init(
+    ctx: typer.Context,
     force: bool = typer.Option(False, "--force", help="Overwrite existing preferences.md."),
+    log_format: LogFormat | None = typer.Option(
+        None,
+        "--log-format",
+        help="Stderr log format: text or json (JSONL).",
+    ),
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] | None = typer.Option(
+        None,
+        "--log-level",
+        case_sensitive=False,
+        help="Structured log verbosity.",
+    ),
+    log_file: Path | None = typer.Option(
+        None,
+        "--log-file",
+        help="Append structured JSON Lines logs to this file path.",
+    ),
 ) -> None:
     """Copy the starter preferences.md template into the local data folder."""
-    try:
-        orchestrator = _build_orchestrator(require_vertex_ai=False)
-        target = orchestrator.init_preferences(force=force)
-    except (FileExistsError, FileNotFoundError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
-    console.print(f"Created starter preferences file at [bold]{target}[/bold].")
+    with _cli_logging_session(
+        ctx,
+        "prefs init",
+        log_format=log_format,
+        log_level=log_level,
+        log_file=log_file,
+        quiet=True,
+        meta={"force": force},
+    ) as (_, resolved_format):
+        try:
+            orchestrator = _build_orchestrator(require_vertex_ai=False)
+            target = orchestrator.init_preferences(force=force)
+        except (FileExistsError, FileNotFoundError) as exc:
+            _handle_expected_error("prefs init", exc, resolved_format)
+        console.print(f"Created starter preferences file at [bold]{target}[/bold].")
 
 
 @prefs_app.command("show")
-def prefs_show() -> None:
+def prefs_show(
+    ctx: typer.Context,
+    log_format: LogFormat | None = typer.Option(
+        None,
+        "--log-format",
+        help="Stderr log format: text or json (JSONL).",
+    ),
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] | None = typer.Option(
+        None,
+        "--log-level",
+        case_sensitive=False,
+        help="Structured log verbosity.",
+    ),
+    log_file: Path | None = typer.Option(
+        None,
+        "--log-file",
+        help="Append structured JSON Lines logs to this file path.",
+    ),
+) -> None:
     """Print raw preferences.md and currently cached parsed rules."""
-    try:
-        orchestrator = _build_orchestrator(require_vertex_ai=False)
-        raw_md, digest, memory = orchestrator.show_preferences()
-    except PreferencesNotFoundError as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
+    with _cli_logging_session(
+        ctx,
+        "prefs show",
+        log_format=log_format,
+        log_level=log_level,
+        log_file=log_file,
+        quiet=True,
+    ) as (_, resolved_format):
+        try:
+            orchestrator = _build_orchestrator(require_vertex_ai=False)
+            raw_md, digest, memory = orchestrator.show_preferences()
+        except PreferencesNotFoundError as exc:
+            _handle_expected_error("prefs show", exc, resolved_format)
 
-    console.print(f"[bold]preferences.md[/bold] (sha256: {digest[:12]}...)")
-    typer.echo(raw_md)
-    cache_status = "up to date" if memory.preferences_sha256 == digest else "stale / unparsed"
-    console.print(f"\n[bold]Cached ParsedPreferences[/bold] ({cache_status}):")
-    typer.echo(render_json(memory.parsed_preferences))
+        console.print(f"[bold]preferences.md[/bold] (sha256: {digest[:12]}...)")
+        typer.echo(raw_md)
+        cache_status = "up to date" if memory.preferences_sha256 == digest else "stale / unparsed"
+        console.print(f"\n[bold]Cached ParsedPreferences[/bold] ({cache_status}):")
+        typer.echo(render_json(memory.parsed_preferences))
 
 
 @prefs_app.command("parse")
 def prefs_parse(
+    ctx: typer.Context,
     quiet: bool = typer.Option(
         False,
         "--quiet",
         "-q",
         help="Suppress intermediate progress status on stderr.",
     ),
+    log_format: LogFormat | None = typer.Option(
+        None,
+        "--log-format",
+        help="Stderr log format: text (Rich progress) or json (JSONL).",
+    ),
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] | None = typer.Option(
+        None,
+        "--log-level",
+        case_sensitive=False,
+        help="Structured log verbosity (DEBUG includes prompts/responses).",
+    ),
+    log_file: Path | None = typer.Option(
+        None,
+        "--log-file",
+        help="Append structured JSON Lines logs to this file path.",
+    ),
 ) -> None:
     """Dry-run PreferencesParserAgent on your current preferences.md."""
-    try:
-        progress = _CliProgressReporter(err_console, quiet=quiet)
-        orchestrator = _build_orchestrator(require_vertex_ai=True, on_progress=progress)
-        with progress:
-            digest, parsed, _ = asyncio.run(orchestrator.parse_preferences_dry_run())
-    except (PreferencesNotFoundError, ValueError) as exc:
-        err_console.print(f"[red]Error:[/red] {exc}")
-        raise typer.Exit(code=1) from exc
+    with _cli_logging_session(
+        ctx,
+        "prefs parse",
+        log_format=log_format,
+        log_level=log_level,
+        log_file=log_file,
+        quiet=quiet,
+    ) as (progress, resolved_format):
+        try:
+            orchestrator = _build_orchestrator(require_vertex_ai=True, on_progress=progress)
+            with progress:
+                digest, parsed, _ = asyncio.run(orchestrator.parse_preferences_dry_run())
+        except (PreferencesNotFoundError, ValueError) as exc:
+            _handle_expected_error("prefs parse", exc, resolved_format)
 
-    console.print(f"[bold]ParsedPreferences[/bold] (dry-run for sha256: {digest[:12]}...):")
-    typer.echo(render_json(parsed))
+        console.print(f"[bold]ParsedPreferences[/bold] (dry-run for sha256: {digest[:12]}...):")
+        typer.echo(render_json(parsed))
